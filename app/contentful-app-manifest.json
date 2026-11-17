@@ -9,7 +9,9 @@
       "allowNetworks": [
         "orgfarm-04cdf309f4.test1.my.pc-rnd.salesforce.com",
         "tth-inspire-palonia-demo.my.salesforce.com",
-        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com"
+        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com",
+        "trailsignup-fb4f077cdf5625.my.salesforce.com",
+        "hfqt1mjtg14tmmjth12tcnrwg8.c360a.salesforce.com"
       ],
       "accepts": [
         "appaction.call"
@@ -25,7 +27,9 @@
         "orgfarm-04cdf309f4.test1.my.pc-rnd.salesforce.com",
         "my2tcnbxmqzdsyl0h14gmyrvmi.pc-rnd.c360a.salesforce.com",
         "tth-inspire-palonia-demo.my.salesforce.com",
-        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com"
+        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com",
+        "trailsignup-fb4f077cdf5625.my.salesforce.com",
+        "hfqt1mjtg14tmmjth12tcnrwg8.c360a.salesforce.com"
       ],
       "accepts": [
         "appaction.call"
@@ -40,7 +44,9 @@
       "allowNetworks": [
         "orgfarm-04cdf309f4.test1.my.pc-rnd.salesforce.com",
         "tth-inspire-palonia-demo.my.salesforce.com",
-        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com"
+        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com",
+        "trailsignup-fb4f077cdf5625.my.salesforce.com",
+        "hfqt1mjtg14tmmjth12tcnrwg8.c360a.salesforce.com"
       ],
       "accepts": [
         "appaction.call"
@@ -56,7 +62,9 @@
         "orgfarm-04cdf309f4.test1.my.pc-rnd.salesforce.com",
         "my2tcnbxmqzdsyl0h14gmyrvmi.pc-rnd.c360a.salesforce.com",
         "tth-inspire-palonia-demo.my.salesforce.com",
-        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com"
+        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com",
+        "trailsignup-fb4f077cdf5625.my.salesforce.com",
+        "hfqt1mjtg14tmmjth12tcnrwg8.c360a.salesforce.com"
       ],
       "accepts": [
         "appevent.handler"

@@ -336,7 +336,8 @@ export async function runPipeline(
       'catalogSchema',
       `Web connector event "${CATALOG_EVENT}" (fields the tracking script sends)`,
       async () => {
-        const s = (await getConnectionSchemas(core, web!.id))?.schemas?.find((x: any) => x?.name === CATALOG_EVENT);
+        if (!web) return false; // status check, connector not created yet
+        const s = (await getConnectionSchemas(core, web.id))?.schemas?.find((x: any) => x?.name === CATALOG_EVENT);
         const unsent = webEventUnsentRequired(s, CATALOG_SPEC);
         if (unsent.length)
           throw new Error(`The connector's ${CATALOG_EVENT} event requires ${unsent.join(', ')}, which the tracking script doesn't send.`);
@@ -352,7 +353,8 @@ export async function runPipeline(
       'engagementStream',
       `Data stream ${sf.webConnectorName} → ${CATALOG_EVENT} events`,
       async () => {
-        stream = await findWebDataStream(core, web!);
+        if (!web) return false;
+        stream = await findWebDataStream(core, web);
         return !!stream && isCatalog(stream.events) && !lackingColumns(stream).length;
       },
       async () => {
@@ -386,7 +388,8 @@ export async function runPipeline(
       'engagementMapping',
       `Mapping ${sf.webConnectorName} events → ${e.dmoName}`,
       async () => {
-        stream = await findWebDataStream(core, web!);
+        if (!web) return false;
+        stream = await findWebDataStream(core, web);
         const mappings = await getDmoMappings(core, sf.dataSpace, e.dmoName).catch((err) =>
           err?.status === 404 ? null : Promise.reject(err)
         );

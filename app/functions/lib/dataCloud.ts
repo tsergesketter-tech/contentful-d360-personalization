@@ -537,9 +537,10 @@ const isConnectorStream = (d: any, connectionDevName: string) =>
   d?.connectorInfo?.connectorType === 'StreamingApp' && d?.connectorInfo?.connectorDetails?.name === connectionDevName;
 
 // The connector's data stream (one per connector), with its events (labels) and DLO columns
-// (names without __c). Listing /data-streams costs ~0.6s per stream (100+ streams blow the
-// function timeout), so candidates come from SOQL first: a connector's streams are named
-// after the connector label. The full list is only the fallback, so a renamed stream isn't duplicated.
+// (names without __c). Listing /data-streams costs ~0.3–0.6s per stream (240 streams took 77s,
+// american.demo 2026-11-17), so candidates come from SOQL only: a connector's streams are named
+// "{connector label}-…" and the DataStream sObject has no connector reference. A stream renamed
+// away from that isn't found; creating a second one then fails with Salesforce's error.
 export async function findWebDataStream(
   session: SfSession,
   connection: { name: string; label: string }
@@ -556,10 +557,6 @@ export async function findWebDataStream(
       hit = d;
       break;
     }
-  }
-  if (!hit) {
-    const res = await sfFetch(session, `${ssot(session)}/data-streams?limit=200`); // limit=300 returns junk
-    hit = (res?.dataStreams ?? []).find((d: any) => isConnectorStream(d, connection.name));
   }
   if (!hit) return null;
   return {
