@@ -92,6 +92,26 @@ describe('upsertPointDecisions', () => {
     expect((fetch as any).mock.calls.filter((c: any[]) => c[1]?.method === 'GET' && !c[0].includes('/query?'))).toHaveLength(1);
   });
 
+  it("accepts values Salesforce reads back HTML-escaped (&#39;) as written", async () => {
+    let stored: any[] = [];
+    let puts = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: any) => {
+        if (url.includes('/query?')) return json(200, { records: [{ Id: 'P1' }] });
+        if (init.method === 'GET') return json(200, point(stored));
+        puts++;
+        stored = JSON.parse(init.body).decisions.map((d: any) => ({
+          ...d,
+          attributeValues: d.attributeValues.map((v: any) => ({ ...v, value: v.value.replace(/'/g, '&#39;') })),
+        }));
+        return json(200, {});
+      })
+    );
+    await settle(upsert([decision('E_mine_fr_CA', "Dates d'exclusion")]));
+    expect(puts).toBe(1);
+  });
+
   it('never sends UI-authored criteria back (the API rejects them)', async () => {
     const criteria = { type: 'LogicalComparison', operator: 'and', filters: [] };
     const puts: any[] = [];

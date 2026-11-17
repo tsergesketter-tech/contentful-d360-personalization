@@ -26,7 +26,7 @@
  * "Data Graph not found", DMO / CI -> 404.
  */
 import type { DcDataType } from './fieldMapping';
-import { SSOT_API_VERSION, sfFetch, type CdpSession, type SfSession } from './sfAuth';
+import { CONNECT_API_VERSION, SSOT_API_VERSION, sfFetch, type CdpSession, type SfSession } from './sfAuth';
 
 const PUSH_BATCH = 100; // keeps each streaming request well under the payload size limit
 const DELETE_BATCH = 200;
@@ -533,13 +533,34 @@ export function webEventUnsentRequired(existing: any, spec: WebEventSpec): strin
 
 export type WebDataStream = { name: string; events: string[]; dloName: string; dloFields: string[] };
 
+const isConnectorStream = (d: any, connectionDevName: string) =>
+  d?.connectorInfo?.connectorType === 'StreamingApp' && d?.connectorInfo?.connectorDetails?.name === connectionDevName;
+
 // The connector's data stream (one per connector), with its events (labels) and DLO columns
-// (names without __c).
-export async function findWebDataStream(session: SfSession, connectionDevName: string): Promise<WebDataStream | null> {
-  const res = await sfFetch(session, `${ssot(session)}/data-streams?limit=200`); // limit=300 returns junk
-  const hit = (res?.dataStreams ?? []).find(
-    (d: any) => d?.connectorInfo?.connectorType === 'StreamingApp' && d?.connectorInfo?.connectorDetails?.name === connectionDevName
-  );
+// (names without __c). Listing /data-streams costs ~0.6s per stream (100+ streams blow the
+// function timeout), so candidates come from SOQL first: a connector's streams are named
+// after the connector label. The full list is only the fallback, so a renamed stream isn't duplicated.
+export async function findWebDataStream(
+  session: SfSession,
+  connection: { name: string; label: string }
+): Promise<WebDataStream | null> {
+  const like = connection.label.replace(/['\\%_]/g, (c) => `\\${c}`);
+  const q = `SELECT Id FROM DataStream WHERE Name LIKE '${like}%' LIMIT 10`;
+  const ids = await sfFetch(session, `${session.instanceUrl}/services/data/${CONNECT_API_VERSION}/query?q=${encodeURIComponent(q)}`)
+    .then((r) => (r?.records ?? []).map((x: any) => x.Id as string))
+    .catch(() => [] as string[]);
+  let hit: any = null;
+  for (const id of ids) {
+    const d = await sfFetch(session, `${ssot(session)}/data-streams/${id}`).catch(() => null);
+    if (isConnectorStream(d, connection.name)) {
+      hit = d;
+      break;
+    }
+  }
+  if (!hit) {
+    const res = await sfFetch(session, `${ssot(session)}/data-streams?limit=200`); // limit=300 returns junk
+    hit = (res?.dataStreams ?? []).find((d: any) => isConnectorStream(d, connection.name));
+  }
   if (!hit) return null;
   return {
     name: hit.name,

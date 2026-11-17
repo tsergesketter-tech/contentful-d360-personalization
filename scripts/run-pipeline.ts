@@ -3,7 +3,7 @@
  * deploying the app. Uses an already-minted core token and a content type JSON from the CMA.
  *
  *   npx esbuild scripts/run-pipeline.ts --bundle --platform=node --format=esm --outfile=/tmp/run-pipeline.mjs
- *   node /tmp/run-pipeline.mjs <token.json> <contentType.json> [status|provision]
+ *   [RANK=mostEngaged D360_WEB_CONNECTOR_NAME=...] node /tmp/run-pipeline.mjs <token.json> <contentType.json> [status|provision]
  */
 import { readFileSync } from 'node:fs';
 import { runPipeline } from '../app/functions/provisionRecommendations';
@@ -48,7 +48,7 @@ const linkage: Linkage = {
   recordScope: 'all',
   selectedEntryIds: [],
   ...defaultNames(ctId),
-  rankingStrategy: 'newest',
+  rankingStrategy: process.env.RANK === 'mostEngaged' ? 'mostEngaged' : 'newest',
 };
 
 const res = await runPipeline(core, sf, linkage, contentType, op === 'provision');

@@ -232,10 +232,23 @@ const POINT_MAX_VERIFY_RETRIES = 3;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+// Salesforce stores some characters HTML-escaped (an apostrophe reads back as &#39;), so compare
+// unescaped text; otherwise every write looks overwritten and is retried until the timeout.
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+const unescapeHtml = (v: unknown) =>
+  String(v ?? '').replace(/&(#\d+|#x[\da-f]+|amp|lt|gt|quot|apos);/gi, (_, e: string) =>
+    e[0] === '#' ? String.fromCodePoint(e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1))) : ENTITIES[e.toLowerCase()]
+  );
+
 // What a write controls about a decision; ids and server-side extras are ignored.
 function decisionKey(d: Decision): string {
   const values = [...d.attributeValues].sort((a, b) => a.attributeName.localeCompare(b.attributeName));
-  return JSON.stringify([d.label, d.state ?? 'Live', d.personalizerName ?? null, values.map((v) => [v.attributeName, v.value])]);
+  return JSON.stringify([
+    unescapeHtml(d.label),
+    d.state ?? 'Live',
+    d.personalizerName ?? null,
+    values.map((v) => [v.attributeName, unescapeHtml(v.value)]),
+  ]);
 }
 
 /**
