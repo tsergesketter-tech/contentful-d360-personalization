@@ -1,0 +1,600 @@
+/**
+ * App Action (Custom): the Recommendations pipeline for a linked content type.
+ *
+ *   operation=status     read-only checklist of each pipeline step
+ *   operation=provision  create every missing step, in order (idempotent; re-run to resume)
+ *
+ * Pipeline (see lib/dataCloud.ts for the quirks). Two tables per content type, each:
+ *   ingest schema object on the shared connection -> DLO -> data stream onto that DLO -> DMO ->
+ *   DLO->DMO mapping
+ * for the root item (one row per entry, keyed EntryId) and its localizations (one row per entry +
+ * locale, keyed LocalizationId, `locale` = en_US). Then:
+ *   localization -> root DMO relationship (N:1 on EntryId) -> ranking Calculated Insight over the
+ *   root -> item Data Graph (root + localizations + CI) -> one rules-based Recommender (sorted by
+ *   the CI) -> Recommendations content schema -> one Point.
+ * rankingStrategy=mostEngaged adds, before the CI, the site's engagement path (shared by every
+ * content type on that web connector): web connector -> its `catalog` event schema (the fields
+ * lib/tracking.ts sends) -> the connector's data stream (auto DLO) -> engagement DMO + mapping ->
+ * engagement -> root relationship (CatalogObjectId = EntryId). The CI then counts catalog events
+ * per item. Switching strategy repoints the Point's decision at the other Recommender.
+ * Locale is resolved by Salesforce Personalization's localization setup (a one-time Setup step
+ * pointing at the localization DMO's `locale` field) from the request's context.locale.
+ *
+ * Steps that depend on data that isn't there yet (the Data Graph needs the relationship and the CI
+ * to be ACTIVE; the Point needs an ACTIVE Recommender) are reported as `pending` instead of
+ * failing; Provision again.
+ */
+import type { AppActionRequest, FunctionEventContext, FunctionEventHandler, FunctionTypeEnum } from '@contentful/node-apps-toolkit';
+import {
+  deriveSyncFields,
+  dmoFieldName,
+  ingestFieldSpecs,
+  primaryKeyField,
+  type ContentTypeLike,
+  type IngestTable,
+} from './lib/fieldMapping';
+import {
+  createDlo,
+  createDmo,
+  createDmoMapping,
+  createDmoRelationship,
+  createEngagedCalculatedInsight,
+  createEngagementDmo,
+  createFieldMapping,
+  createIngestConnection,
+  createIngestDataStream,
+  createItemDataGraph,
+  createNewestCalculatedInsight,
+  createWebConnection,
+  createWebDataStream,
+  ENGAGED_CI_DIMENSION,
+  ENGAGED_CI_MEASURE,
+  findIngestConnection,
+  findWebConnection,
+  findWebDataStream,
+  getWebBeaconUrl,
+  findIngestSchema,
+  getCalculatedInsight,
+  getConnectionSchemas,
+  getDataGraph,
+  getDlo,
+  getDmo,
+  getDmoMappings,
+  hasDmoRelationship,
+  NEWEST_CI_DIMENSION,
+  NEWEST_CI_MEASURE,
+  patchWebDataStream,
+  upsertIngestSchema,
+  upsertWebEventSchema,
+  webDloColumn,
+  webEventUnsentRequired,
+  type EngagementField,
+  type GraphCi,
+  type IngestConnection,
+  type IngestField,
+  type WebConnection,
+  type WebDataStream,
+  type WebEventSpec,
+} from './lib/dataCloud';
+import {
+  createRecommender,
+  ensureRecommendationsPoint,
+  ensureRecommendationsSchema,
+  findPointId,
+  findRecommenderId,
+  findSchemaId,
+  getPoint,
+} from './lib/personalization';
+import { getCoreSession, missingSfParams, readSfParams, type SfParams, type SfSession } from './lib/sfAuth';
+import { envOf, loadContentType, loadLinkage, updateLinkageFields } from './lib/sync';
+import { engagementNames, recommendationNames, type Linkage } from './lib/linkage';
+import { attributeField, CATALOG_ATTRIBUTES, CATALOG_EVENT, CATALOG_EVENT_FIELDS, CATALOG_EVENT_LABEL } from './lib/tracking';
+
+type StepState = 'done' | 'missing' | 'created' | 'pending' | 'error';
+export type Step = { id: string; label: string; state: StepState; detail?: string };
+
+export type PipelineResult = {
+  ready: boolean;
+  steps: Step[];
+  names: ReturnType<typeof recommendationNames>;
+  // mostEngaged: the site's web connector, once found or created. `catalogSchemaReady` = its
+  // catalog event carries every field the tracking script sends (gates publishing the config).
+  web?: { connectorLabel: string; beaconUrl: string | null; catalogSchemaReady: boolean };
+};
+
+const CATALOG_SPEC: WebEventSpec = { name: CATALOG_EVENT, label: CATALOG_EVENT_LABEL, fields: CATALOG_EVENT_FIELDS };
+
+// Engagement DMO fields and the catalog-event field each is mapped from.
+const ENGAGEMENT_FIELDS: EngagementField[] = [
+  { name: 'EventId', label: 'Event Id', dataType: 'Text', source: 'eventId', primaryKey: true },
+  { name: 'EngagementDateTime', label: 'Engagement Date Time', dataType: 'DateTime', source: 'dateTime' },
+  { name: 'DeviceId', label: 'Device Id', dataType: 'Text', source: 'deviceId' },
+  { name: 'SessionId', label: 'Session Id', dataType: 'Text', source: 'sessionId' },
+  { name: 'EventType', label: 'Event Type', dataType: 'Text', source: 'eventType' },
+  { name: 'InteractionName', label: 'Interaction Name', dataType: 'Text', source: 'interactionName' },
+  { name: 'CatalogObjectId', label: 'Catalog Object Id', dataType: 'Text', source: 'id' },
+  { name: 'CatalogObjectType', label: 'Catalog Object Type', dataType: 'Text', source: 'type' },
+  { name: 'SourceUrl', label: 'Source Url', dataType: 'Text', source: 'sourceUrl' },
+  { name: 'SourceLocale', label: 'Source Locale', dataType: 'Text', source: 'sourceLocale' },
+  ...CATALOG_ATTRIBUTES.map((a) => ({
+    name: `Content${a.charAt(0).toUpperCase()}${a.slice(1)}`,
+    label: `Content ${a.charAt(0).toUpperCase()}${a.slice(1)}`,
+    dataType: 'Text' as const,
+    source: attributeField(a),
+  })),
+];
+
+// A DMO can't be related until its just-created mapping is ACTIVE.
+async function relate(core: SfSession, input: Parameters<typeof createDmoRelationship>[1]) {
+  try {
+    await createDmoRelationship(core, input);
+  } catch (e) {
+    if (/No ObjectSourceTargetMap is ACTIVE/i.test((e as Error).message)) {
+      throw new Error(`PENDING: waiting for the ${input.fromDmo} mapping to become active. Provision again in a minute.`);
+    }
+    throw e;
+  }
+}
+
+const isCatalog = (events: string[]) => events.some((e) => e.toLowerCase() === CATALOG_EVENT);
+const lackingColumns = (stream: WebDataStream) =>
+  CATALOG_EVENT_FIELDS.map((f) => f.name).filter((f) => !webDloColumn(stream.dloFields, CATALOG_EVENT, f));
+
+const TABLES: IngestTable[] = ['root', 'localization'];
+const TABLE_LABEL: Record<IngestTable, string> = { root: '', localization: ' Localization' };
+
+/**
+ * Walk the pipeline in order; with `create`, build each missing step. Stops at the first error
+ * (later steps depend on earlier ones) and marks the rest `missing`.
+ */
+export async function runPipeline(
+  core: SfSession,
+  sf: SfParams,
+  linkage: Linkage,
+  contentType: ContentTypeLike,
+  create: boolean
+): Promise<PipelineResult> {
+  const names = recommendationNames(linkage.contentTypeId, linkage);
+  const syncFields = deriveSyncFields(contentType, linkage.fieldIds);
+  const fields: Record<IngestTable, IngestField[]> = {
+    root: ingestFieldSpecs(syncFields, 'root'),
+    localization: ingestFieldSpecs(syncFields, 'localization'),
+  };
+  const label = contentType.name;
+  const steps: Step[] = [];
+  let blocked = false;
+
+  // One step: `exists` checks, `make` creates. Returns whether the step is now in place.
+  const step = async (id: string, stepLabel: string, exists: () => Promise<boolean>, make?: () => Promise<void>) => {
+    if (blocked) {
+      steps.push({ id, label: stepLabel, state: 'missing' });
+      return false;
+    }
+    try {
+      if (await exists()) {
+        steps.push({ id, label: stepLabel, state: 'done' });
+        return true;
+      }
+      if (!create || !make) {
+        steps.push({ id, label: stepLabel, state: 'missing' });
+        blocked = create;
+        return false;
+      }
+      await make();
+      steps.push({ id, label: stepLabel, state: 'created' });
+      return true;
+    } catch (e) {
+      const message = (e as Error).message;
+      const pending = /PENDING:/.test(message);
+      steps.push({ id, label: stepLabel, state: pending ? 'pending' : 'error', detail: message.replace('PENDING:', '').trim() });
+      blocked = true;
+      return false;
+    }
+  };
+
+  // Every content type shares this one connection.
+  let found: IngestConnection | null = null;
+  await step(
+    'connection',
+    `Ingestion API connection "${sf.ingestSourceName}"`,
+    async () => !!(found = await findIngestConnection(core, sf.ingestSourceName)),
+    async () => {
+      found = await createIngestConnection(core, sf.ingestSourceName);
+    }
+  );
+  const connection = found as IngestConnection | null;
+  if (!connection) return { ready: false, steps, names };
+
+  for (const table of TABLES) {
+    const t = names[table];
+    const primaryKey = primaryKeyField(table);
+    const tableLabel = `${label}${TABLE_LABEL[table]}`;
+
+    let schemaInUse = false;
+    await step(
+      `ingestSchema:${table}`,
+      `Ingest schema object "${t.objectName}"`,
+      async () => {
+        const s = findIngestSchema(await getConnectionSchemas(core, connection.id), t.objectName);
+        schemaInUse = s?.availabilityStatus === 'In Use';
+        const have = new Set((s?.fields ?? []).map((f: any) => f.name));
+        return !!s && fields[table].every((f) => have.has(f.name));
+      },
+      async () => {
+        await upsertIngestSchema(core, connection.id, t.objectName, fields[table]);
+      }
+    );
+    // Registered fields can never be retyped or removed (even on an unused object, and an object
+    // dropped from the set comes back on the next PUT), so every later step uses the registered type.
+    if (!blocked) {
+      const registered = findIngestSchema(await getConnectionSchemas(core, connection.id), t.objectName);
+      const types = new Map<string, any>((registered?.fields ?? []).map((f: any) => [f.name, f.dataType]));
+      fields[table] = fields[table].map((f) => ({ ...f, dataType: types.get(f.name) ?? f.dataType }));
+    }
+
+    await step(
+      `dlo:${table}`,
+      `Data Lake Object ${t.dloName}`,
+      async () => !!(await getDlo(core, t.dloName)),
+      async () => {
+        await createDlo(core, sf.dataSpace, { name: t.dloName, label: tableLabel, fields: fields[table], primaryKey });
+      }
+    );
+
+    // A schema object flips to "In Use" once a stream exists on it; never delete + recreate streams.
+    await step(
+      `dataStream:${table}`,
+      `Data stream ${connection.label} → ${t.objectName}`,
+      async () => schemaInUse,
+      async () => {
+        await createIngestDataStream(core, {
+          label: `${connection.label}_${t.objectName}`,
+          connectionDevName: connection.name,
+          objectName: t.objectName,
+          dloName: t.dloName,
+          fields: fields[table],
+        });
+      }
+    );
+
+    await step(
+      `dmo:${table}`,
+      `Data Model Object ${t.dmoName}`,
+      async () => {
+        const dmo = await getDmo(core, t.dmoName);
+        if (!dmo) return false;
+        const have = new Set((dmo.fields ?? []).map((f: any) => f.name));
+        const lacking = fields[table].map((f) => dmoFieldName(f.name)).filter((n) => !have.has(n));
+        if (lacking.length) throw new Error(`${t.dmoName} already exists without ${lacking.join(', ')}.`);
+        return true;
+      },
+      async () => {
+        await createDmo(core, sf.dataSpace, { dmoName: t.dmoName, label: tableLabel, fields: fields[table], primaryKey });
+      }
+    );
+
+    await step(
+      `dmoMapping:${table}`,
+      `Mapping ${t.dloName} → ${t.dmoName}`,
+      async () => {
+        // 404 while the DMO doesn't exist yet.
+        const mappings = await getDmoMappings(core, sf.dataSpace, t.dmoName).catch((e) => (e?.status === 404 ? null : Promise.reject(e)));
+        return JSON.stringify(mappings ?? '').includes(t.dloName);
+      },
+      async () => {
+        await createDmoMapping(core, sf.dataSpace, {
+          dloName: t.dloName,
+          dmoName: t.dmoName,
+          ingestFieldNames: fields[table].map((f) => f.name),
+        });
+      }
+    );
+  }
+
+  await step(
+    'relationship',
+    `Relationship ${names.localization.dmoName} → ${names.root.dmoName} (EntryId)`,
+    async () => hasDmoRelationship(core, names.localization.dmoName, names.root.dmoName),
+    async () => {
+      await relate(core, {
+        fromDmo: names.localization.dmoName,
+        fromField: 'EntryId__c',
+        toDmo: names.root.dmoName,
+        toField: 'EntryId__c',
+      });
+    }
+  );
+
+  const engaged = linkage.rankingStrategy === 'mostEngaged';
+  const engagement = engaged ? await provisionEngagement() : null;
+
+  async function provisionEngagement() {
+    if (!sf.webConnectorName) {
+      steps.push({
+        id: 'webConnector',
+        label: 'Web connector',
+        state: 'error',
+        detail: "Most engaged ranking needs the site's Web connector name in the app configuration.",
+      });
+      blocked = true;
+      return null;
+    }
+    const e = engagementNames(sf.webConnectorName);
+    let web: WebConnection | null = null;
+    let stream: WebDataStream | null = null;
+    let catalogSchemaReady = false;
+
+    await step(
+      'webConnector',
+      `Web connector "${sf.webConnectorName}"`,
+      async () => !!(web = await findWebConnection(core, sf.webConnectorName)),
+      async () => {
+        web = await createWebConnection(core, sf.webConnectorName);
+      }
+    );
+    await step(
+      'catalogSchema',
+      `Web connector event "${CATALOG_EVENT}" (fields the tracking script sends)`,
+      async () => {
+        const s = (await getConnectionSchemas(core, web!.id))?.schemas?.find((x: any) => x?.name === CATALOG_EVENT);
+        const unsent = webEventUnsentRequired(s, CATALOG_SPEC);
+        if (unsent.length)
+          throw new Error(`The connector's ${CATALOG_EVENT} event requires ${unsent.join(', ')}, which the tracking script doesn't send.`);
+        const have = new Set((s?.fields ?? []).map((f: any) => f.name));
+        return (catalogSchemaReady = !!s && CATALOG_EVENT_FIELDS.every((f) => have.has(f.name)));
+      },
+      async () => {
+        await upsertWebEventSchema(core, web!.id, CATALOG_SPEC);
+        catalogSchemaReady = true;
+      }
+    );
+    await step(
+      'engagementStream',
+      `Data stream ${sf.webConnectorName} → ${CATALOG_EVENT} events`,
+      async () => {
+        stream = await findWebDataStream(core, web!.name);
+        return !!stream && isCatalog(stream.events) && !lackingColumns(stream).length;
+      },
+      async () => {
+        // New fields on an already-streamed event need syncSchema to reach the DLO.
+        if (!stream)
+          await createWebDataStream(core, sf.dataSpace, { name: e.streamName, connectionDevName: web!.name, events: [CATALOG_EVENT] });
+        else if (!isCatalog(stream.events)) await patchWebDataStream(core, stream.name, { addEvents: [CATALOG_EVENT] });
+        else await patchWebDataStream(core, stream.name, { syncSchema: true });
+      }
+    );
+    await step(
+      'engagementDmo',
+      `Engagement Data Model Object ${e.dmoName}`,
+      async () => {
+        const dmo = await getDmo(core, e.dmoName);
+        if (!dmo) return false;
+        const have = new Set((dmo.fields ?? []).map((f: any) => f.name));
+        const lacking = ENGAGEMENT_FIELDS.map((f) => `${f.name}__c`).filter((n) => !have.has(n));
+        if (lacking.length) throw new Error(`${e.dmoName} already exists without ${lacking.join(', ')}.`);
+        return true;
+      },
+      async () => {
+        await createEngagementDmo(core, sf.dataSpace, {
+          dmoName: e.dmoName,
+          label: `${sf.webConnectorName} Engagement`,
+          fields: ENGAGEMENT_FIELDS,
+        });
+      }
+    );
+    await step(
+      'engagementMapping',
+      `Mapping ${sf.webConnectorName} events → ${e.dmoName}`,
+      async () => {
+        stream = await findWebDataStream(core, web!.name);
+        const mappings = await getDmoMappings(core, sf.dataSpace, e.dmoName).catch((err) =>
+          err?.status === 404 ? null : Promise.reject(err)
+        );
+        return !!stream?.dloName && JSON.stringify(mappings ?? '').includes(stream.dloName);
+      },
+      async () => {
+        const lacking = stream ? lackingColumns(stream) : ['(no data stream yet)'];
+        if (!stream?.dloName || lacking.length) {
+          throw new Error(`PENDING: waiting for the data stream's DLO to gain ${lacking.join(', ')}. Provision again in a minute.`);
+        }
+        await createFieldMapping(core, sf.dataSpace, {
+          dloName: stream.dloName,
+          dmoName: e.dmoName,
+          pairs: ENGAGEMENT_FIELDS.map((f) => [`${webDloColumn(stream!.dloFields, CATALOG_EVENT, f.source)}__c`, `${f.name}__c`]),
+        });
+      }
+    );
+    // TODO(verify): one engagement DMO related to several content types' roots on the same field.
+    await step(
+      'engagementRelationship',
+      `Relationship ${e.dmoName} → ${names.root.dmoName} (CatalogObjectId = EntryId)`,
+      async () => hasDmoRelationship(core, e.dmoName, names.root.dmoName),
+      async () => {
+        await relate(core, { fromDmo: e.dmoName, fromField: 'CatalogObjectId__c', toDmo: names.root.dmoName, toField: 'EntryId__c' });
+      }
+    );
+
+    const w = web as WebConnection | null;
+    const beaconUrl = w ? await getWebBeaconUrl(core, w.id).catch(() => null) : null;
+    return { names: e, web: w ? { connectorLabel: w.label, beaconUrl, catalogSchemaReady } : undefined };
+  }
+
+  const rankLabel = engaged ? 'most engaged' : 'newest';
+  const ciLabel = `${label} ${engaged ? 'Most Engaged' : 'Newest'}`;
+  const ci: GraphCi = engaged
+    ? {
+        name: names.ciName,
+        label: ciLabel,
+        dimension: ENGAGED_CI_DIMENSION,
+        measure: ENGAGED_CI_MEASURE,
+        measureDataType: 'Number',
+        prefix: 'Engaged',
+      }
+    : {
+        name: names.ciName,
+        label: ciLabel,
+        dimension: NEWEST_CI_DIMENSION,
+        measure: NEWEST_CI_MEASURE,
+        measureDataType: 'DateTime',
+        prefix: 'Newest',
+      };
+
+  await step(
+    'ci',
+    `Calculated Insight ${names.ciName} (${rankLabel})`,
+    async () => {
+      const existing = await getCalculatedInsight(core, names.ciName);
+      const dmo = engagement?.names.dmoName;
+      if (existing && dmo && existing.expression && !String(existing.expression).includes(dmo)) {
+        throw new Error(`${names.ciName} already exists but doesn't count ${dmo}; delete it (and any Data Graph using it) to rebuild.`);
+      }
+      return !!existing;
+    },
+    async () => {
+      if (engagement) {
+        await createEngagedCalculatedInsight(core, sf.dataSpace, {
+          ciName: names.ciName,
+          label: ciLabel,
+          rootDmoName: names.root.dmoName,
+          engagementDmoName: engagement.names.dmoName,
+        });
+      } else {
+        await createNewestCalculatedInsight(core, sf.dataSpace, { ciName: names.ciName, label: ciLabel, dmoName: names.root.dmoName });
+      }
+    }
+  );
+
+  await step(
+    'dataGraph',
+    `Item Data Graph ${names.dataGraphName}`,
+    async () => !!(await getDataGraph(core, names.dataGraphName)),
+    async () => {
+      try {
+        await createItemDataGraph(core, sf.dataSpace, {
+          name: names.dataGraphName,
+          label: `${label} ${engaged ? 'Engaged' : 'Catalog'}`,
+          root: { dmoName: names.root.dmoName, label, fields: fields.root, primaryKey: primaryKeyField('root') },
+          localization: {
+            dmoName: names.localization.dmoName,
+            label: `${label} Localization`,
+            fields: fields.localization,
+            primaryKey: primaryKeyField('localization'),
+          },
+          ci,
+        });
+      } catch (e) {
+        // A just-created relationship syncs to Data Cloud asynchronously (minutes, sometimes ~30+).
+        if (/Participating DMOs are not related/i.test((e as Error).message)) {
+          throw new Error(
+            `PENDING: waiting for the relationships to ${names.root.dmoName} to become active. Provision again in a few minutes.`
+          );
+        }
+        // A just-created CI can't back a Data Graph until it is ACTIVE.
+        const existing = await getCalculatedInsight(core, names.ciName).catch(() => null);
+        if (existing && existing.calculatedInsightStatus !== 'ACTIVE') {
+          throw new Error(
+            `PENDING: waiting for ${names.ciName} to become ACTIVE (status ${existing.calculatedInsightStatus}). Provision again in a few minutes.`
+          );
+        }
+        throw e;
+      }
+    }
+  );
+
+  await step(
+    'recommender',
+    `Recommender ${names.recommenderName} (${rankLabel} first)`,
+    async () => !!(await findRecommenderId(core, names.recommenderName, ciLabel)),
+    async () => {
+      await createRecommender(core, sf, {
+        name: names.recommenderName,
+        label: ciLabel,
+        itemDataGraphName: names.dataGraphName,
+        ciName: names.ciName,
+        ciMetricName: ci.measure,
+      });
+    }
+  );
+
+  // The schema fixes which root DMO fields each recommended item returns (can't change after create).
+  const fieldNames = fields.root.map((f) => dmoFieldName(f.name));
+  await step(
+    'schema',
+    `Recommendations content schema ${names.schemaName}`,
+    async () => !!(await findSchemaId(core, names.schemaName)),
+    async () => {
+      const res = await ensureRecommendationsSchema(core, sf, {
+        name: names.schemaName,
+        label: `${label} Recommendations`,
+        dmoName: names.root.dmoName,
+        fieldNames,
+      });
+      if (res.missingFields.length) {
+        throw new Error(
+          `${names.schemaName} doesn't return ${res.missingFields.join(', ')}; Salesforce can't add fields to an existing schema.`
+        );
+      }
+    }
+  );
+
+  // Done when the Point's decision is served by this strategy's Recommender; otherwise the
+  // (single, fixed-name) decision is repointed.
+  await step(
+    'point',
+    `Personalization Point ${names.pointName} → ${names.recommenderName}`,
+    async () => {
+      const id = await findPointId(core, names.pointName);
+      if (!id) return false;
+      const point = await getPoint(core, id);
+      return point.decisions.some((d) => d.personalizerName === names.recommenderName && d.state === 'Live');
+    },
+    async () => {
+      try {
+        await ensureRecommendationsPoint(core, sf, {
+          name: names.pointName,
+          label: `${label} - Recommendations`,
+          schemaName: names.schemaName,
+          recommenderName: names.recommenderName,
+        });
+      } catch (e) {
+        // A just-created recommender activates a minute or so later.
+        if (/recommender has a non-ACTIVE status/i.test((e as Error).message)) {
+          throw new Error(`PENDING: waiting for ${names.recommenderName} to become ACTIVE. Provision again in a minute.`);
+        }
+        throw e;
+      }
+    }
+  );
+
+  const ready = steps.every((s) => s.state === 'done' || s.state === 'created');
+  return { ready, steps, names, web: engagement?.web };
+}
+
+export const handler: FunctionEventHandler<FunctionTypeEnum.AppActionCall> = async (
+  event: AppActionRequest,
+  context: FunctionEventContext
+) => {
+  const { linkageEntryId, operation = 'status' } = (event.body ?? {}) as { linkageEntryId?: string; operation?: string };
+  if (!linkageEntryId) return { ok: false, error: 'linkageEntryId is required' };
+
+  const env = envOf(context);
+  try {
+    const linkage = await loadLinkage(env, linkageEntryId);
+    const sf = readSfParams(context, linkage.targetOrg);
+    const missing = missingSfParams(sf);
+    if (missing) return { ok: false, error: missing };
+    const core = await getCoreSession(sf);
+    const contentType = await loadContentType(env, linkage.contentTypeId);
+    const res = await runPipeline(core, sf, linkage, contentType, operation === 'provision');
+    await updateLinkageFields(env, linkageEntryId, {
+      status: res.ready ? 'ready' : 'pending',
+      dloName: res.names.root.dloName,
+      dmoName: res.names.root.dmoName,
+      dataGraphName: res.names.dataGraphName,
+      recommenderName: res.names.recommenderName,
+    });
+    return { ok: true, ...res };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+};

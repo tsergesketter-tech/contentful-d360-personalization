@@ -1,0 +1,122 @@
+{
+  "functions": [
+    {
+      "id": "createContentSchema",
+      "name": "Create/Update Personalization Content Schema",
+      "description": "Derives a Salesforce Personalization content schema from the selected fields of a Contentful content type and creates it, or grows an existing one's attribute list in place.",
+      "path": "functions/createContentSchema.js",
+      "entryFile": "functions/createContentSchema.ts",
+      "allowNetworks": [
+        "orgfarm-04cdf309f4.test1.my.pc-rnd.salesforce.com",
+        "tth-inspire-palonia-demo.my.salesforce.com",
+        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com"
+      ],
+      "accepts": [
+        "appaction.call"
+      ]
+    },
+    {
+      "id": "backfillContentType",
+      "name": "Backfill Content Type",
+      "description": "Syncs every in-scope published entry of a linked content type: upserts Personalization Point decisions (Manual content) and/or pushes Ingestion API rows (Recommendations).",
+      "path": "functions/backfillContentType.js",
+      "entryFile": "functions/backfillContentType.ts",
+      "allowNetworks": [
+        "orgfarm-04cdf309f4.test1.my.pc-rnd.salesforce.com",
+        "my2tcnbxmqzdsyl0h14gmyrvmi.pc-rnd.c360a.salesforce.com",
+        "tth-inspire-palonia-demo.my.salesforce.com",
+        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com"
+      ],
+      "accepts": [
+        "appaction.call"
+      ]
+    },
+    {
+      "id": "provisionRecommendations",
+      "name": "Provision Recommendations Pipeline",
+      "description": "Checks and provisions the Recommendations pipeline for a linked content type: Ingestion API schema -> DLO -> DMO mapping -> item Data Graph -> Recommender. Also refreshes the item Data Graph.",
+      "path": "functions/provisionRecommendations.js",
+      "entryFile": "functions/provisionRecommendations.ts",
+      "allowNetworks": [
+        "orgfarm-04cdf309f4.test1.my.pc-rnd.salesforce.com",
+        "tth-inspire-palonia-demo.my.salesforce.com",
+        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com"
+      ],
+      "accepts": [
+        "appaction.call"
+      ]
+    },
+    {
+      "id": "d360PersonalizationSync",
+      "name": "Publish -> Salesforce Personalization Sync",
+      "description": "On Entry.publish/unpublish/delete for any content type with an active personalizationSyncLinkage: upserts/retires Personalization Point decisions and/or pushes/deletes Ingestion API rows.",
+      "path": "functions/d360PersonalizationSync.js",
+      "entryFile": "functions/d360PersonalizationSync.ts",
+      "allowNetworks": [
+        "orgfarm-04cdf309f4.test1.my.pc-rnd.salesforce.com",
+        "my2tcnbxmqzdsyl0h14gmyrvmi.pc-rnd.c360a.salesforce.com",
+        "tth-inspire-palonia-demo.my.salesforce.com",
+        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com"
+      ],
+      "accepts": [
+        "appevent.handler"
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "id": "createContentSchema",
+      "name": "Create/Update Content Schema",
+      "description": "Creates (or grows) the ManualContent schema for a linked content type.",
+      "type": "function-invocation",
+      "functionId": "createContentSchema",
+      "category": "Custom",
+      "parameters": [
+        {
+          "id": "linkageEntryId",
+          "name": "personalizationSyncLinkage entry id",
+          "type": "Symbol",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "backfillContentType",
+      "name": "Backfill Content Type",
+      "description": "Syncs every in-scope published entry of a linked content type.",
+      "type": "function-invocation",
+      "functionId": "backfillContentType",
+      "category": "Custom",
+      "parameters": [
+        {
+          "id": "linkageEntryId",
+          "name": "personalizationSyncLinkage entry id",
+          "type": "Symbol",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "provisionRecommendations",
+      "name": "Provision Recommendations Pipeline",
+      "description": "Checks/provisions the Recommendations pipeline, or refreshes the item Data Graph.",
+      "type": "function-invocation",
+      "functionId": "provisionRecommendations",
+      "category": "Custom",
+      "parameters": [
+        {
+          "id": "linkageEntryId",
+          "name": "personalizationSyncLinkage entry id",
+          "type": "Symbol",
+          "required": true
+        },
+        {
+          "id": "operation",
+          "name": "Operation (status | provision | refreshDataGraph)",
+          "type": "Symbol",
+          "required": false
+        }
+      ]
+    }
+  ]
+}
