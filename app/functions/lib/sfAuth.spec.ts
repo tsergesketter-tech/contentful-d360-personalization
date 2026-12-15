@@ -12,15 +12,12 @@ describe('readSfParams', () => {
     expect(missingSfParams(sf)).toBeNull();
   });
 
-  it('reads a target org from SF_ADDITIONAL_ORGS with defaults, not installation values', () => {
-    const orgs = { site: { instanceUrl: 'https://site.my.salesforce.com/', clientId: 'c2', clientSecret: 's2', profileDataGraphName: 'Web_DG' } };
-    const sf = readSfParams(ctx({ ...install, SF_ADDITIONAL_ORGS: JSON.stringify(orgs) }), 'site');
-    expect(sf).toMatchObject({ instanceUrl: 'https://site.my.salesforce.com', clientId: 'c2', dataSpace: 'default', profileDataGraphName: 'Web_DG', targetOrg: 'site' });
-    expect(missingSfParams(sf)).toBeNull();
+  it('ignores a leftover SF_ADDITIONAL_ORGS param: the installation has one org', () => {
+    const orgs = { site: { instanceUrl: 'https://site.my.salesforce.com', clientId: 'c2', clientSecret: 's2' } };
+    expect(readSfParams(ctx({ ...install, SF_ADDITIONAL_ORGS: JSON.stringify(orgs) })).instanceUrl).toBe('https://install.my.salesforce.com');
   });
 
-  it('reports an unknown or unparsable target org instead of falling back', () => {
-    expect(missingSfParams(readSfParams(ctx(install), 'site'))).toMatch(/"site" is not configured in SF_ADDITIONAL_ORGS/);
-    expect(missingSfParams(readSfParams(ctx({ ...install, SF_ADDITIONAL_ORGS: '{bad' }), 'site'))).toMatch(/"site"/);
+  it('reports missing installation credentials', () => {
+    expect(missingSfParams(readSfParams(ctx({})))).toMatch(/not configured on this app installation/);
   });
 });

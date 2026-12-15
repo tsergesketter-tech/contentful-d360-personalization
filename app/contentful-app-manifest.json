@@ -53,6 +53,24 @@
       ]
     },
     {
+      "id": "testConnection",
+      "name": "Test Salesforce Connection",
+      "description": "Config-screen Test connection: runs the Salesforce client-credentials and Data Cloud token handshake with the saved installation parameters, then checks the configured connector and Data Graph names.",
+      "path": "functions/testConnection.js",
+      "entryFile": "functions/testConnection.ts",
+      "allowNetworks": [
+        "orgfarm-04cdf309f4.test1.my.pc-rnd.salesforce.com",
+        "my2tcnbxmqzdsyl0h14gmyrvmi.pc-rnd.c360a.salesforce.com",
+        "tth-inspire-palonia-demo.my.salesforce.com",
+        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com",
+        "trailsignup-fb4f077cdf5625.my.salesforce.com",
+        "hfqt1mjtg14tmmjth12tcnrwg8.c360a.salesforce.com"
+      ],
+      "accepts": [
+        "appaction.call"
+      ]
+    },
+    {
       "id": "d360PersonalizationSync",
       "name": "Publish -> Salesforce Personalization Sync",
       "description": "On Entry.publish/unpublish/delete for any content type with an active personalizationSyncLinkage: upserts/retires Personalization Point decisions and/or pushes/deletes Ingestion API rows.",
@@ -101,13 +119,19 @@
           "name": "personalizationSyncLinkage entry id",
           "type": "Symbol",
           "required": true
+        },
+        {
+          "id": "cursor",
+          "name": "Round to run (returned by the previous round)",
+          "type": "Symbol",
+          "required": false
         }
       ]
     },
     {
       "id": "provisionRecommendations",
       "name": "Provision Recommendations Pipeline",
-      "description": "Checks/provisions the Recommendations pipeline, or refreshes the item Data Graph.",
+      "description": "Checks/provisions the Recommendations pipeline, or test-requests its Point(s).",
       "type": "function-invocation",
       "functionId": "provisionRecommendations",
       "category": "Custom",
@@ -120,11 +144,38 @@
         },
         {
           "id": "operation",
-          "name": "Operation (status | provision | refreshDataGraph)",
+          "name": "Operation (status | provision | test)",
+          "type": "Symbol",
+          "required": false
+        },
+        {
+          "id": "locale",
+          "name": "Test: locale, Salesforce style (de_DE)",
+          "type": "Symbol",
+          "required": false
+        },
+        {
+          "id": "individualId",
+          "name": "Test: Individual ID (blank = new visitor)",
+          "type": "Symbol",
+          "required": false
+        },
+        {
+          "id": "resumeFrom",
+          "name": "Step id to resume the walk from (returned by the previous round)",
           "type": "Symbol",
           "required": false
         }
       ]
+    },
+    {
+      "id": "testConnection",
+      "name": "Test Salesforce Connection",
+      "description": "Checks the Salesforce + Data Cloud auth handshake for the saved configuration.",
+      "type": "function-invocation",
+      "functionId": "testConnection",
+      "category": "Custom",
+      "parameters": []
     }
   ]
 }

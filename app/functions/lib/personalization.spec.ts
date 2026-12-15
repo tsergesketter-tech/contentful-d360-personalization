@@ -140,4 +140,24 @@ describe('upsertPointDecisions', () => {
     await expect(settle(upsert([decision('E_a_en_US')]))).rejects.toThrow(/bad attribute/);
     expect((fetch as any).mock.calls.filter((c: any[]) => c[1]?.method === 'PUT')).toHaveLength(1);
   });
+
+  it('refuses to create a Point with more decisions than Salesforce allows', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => json(200, { records: [] }))
+    );
+    const many = Array.from({ length: 32 }, (_, i) => decision(`E_${i}_en_US`));
+    await expect(settle(upsert(many))).rejects.toThrow(/32 decisions.*allows 25/);
+    expect((fetch as any).mock.calls.filter((c: any[]) => c[1]?.method === 'POST')).toHaveLength(0);
+  });
+
+  it('refuses an update that would push the Point past the limit, counting existing decisions', async () => {
+    const existing = Array.from({ length: 24 }, (_, i) => decision(`E_old${i}_en_US`));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => (url.includes('/query?') ? json(200, { records: [{ Id: 'P1' }] }) : json(200, point(existing))))
+    );
+    await expect(settle(upsert([decision('E_new1_en_US'), decision('E_new2_en_US')]))).rejects.toThrow(/26 decisions/);
+    expect((fetch as any).mock.calls.filter((c: any[]) => c[1]?.method === 'PUT')).toHaveLength(0);
+  });
 });

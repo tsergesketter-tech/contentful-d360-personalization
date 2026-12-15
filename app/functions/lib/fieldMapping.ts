@@ -306,11 +306,14 @@ export function entryToLocalizationRows(
   entry: EntryLike,
   fields: SyncField[],
   locales: LocaleLike[],
-  assetUrls: Map<string, string>
+  assetUrls: Map<string, string>,
+  // Locales to emit rows for (empty = all). `locales` stays the full list for fallback chains.
+  onlyCodes: string[] = []
 ): IngestRow[] {
   const localized = tableFields(fields, 'localization');
   if (!localized.length) return [];
-  return localesWithContent(entry, fields, locales).map((code) =>
+  const codes = localesWithContent(entry, fields, locales).filter((c) => !onlyCodes.length || onlyCodes.includes(c));
+  return codes.map((code) =>
     fillFields(
       {
         LocalizationId_c: localizationId(entry.sys.id, code),

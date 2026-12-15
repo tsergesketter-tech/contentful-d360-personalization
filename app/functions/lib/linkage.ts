@@ -20,18 +20,26 @@ export type Linkage = {
   syncManual: boolean;
   syncRecommendations: boolean;
   fieldIds: string[];
+  // Recommendations record scope. (Linkages saved before manualEntryIds existed also use it for Manual.)
   recordScope: RecordScope;
   selectedEntryIds: string[];
+  // Manual: the records that get decisions. Undefined on older linkages -> recordScope applies.
+  manualEntryIds?: string[];
+  // Space key in every Salesforce name this linkage creates, so two spaces syncing the same
+  // content type into one org don't share objects. Undefined on older linkages -> legacy names.
+  nameKey?: string;
   schemaName: string;
   schemaId?: string;
   pointName: string;
   pointId?: string;
   ingestObjectName: string;
   rankingStrategy: RankingStrategy;
-  // Key into the SF_ADDITIONAL_ORGS install param; blank = the installation's org.
-  targetOrg?: string;
-  // Manual content only: locales that get decisions (empty = every locale).
+  // Manual: the locales that get a decision per record (empty = the space's default locale only).
+  // A Point holds 25 decisions, so records x locales must fit; past that, use Recommendations.
   localeCodes: string[];
+  // Recommendations: the locales that get a localization row (empty = every locale). The root row
+  // always carries the default locale.
+  localizationLocaleCodes: string[];
   // Website content zone this content renders into (sitemap contentZones), for tracking.
   zoneName?: string;
   zoneSelector?: string;
@@ -53,12 +61,23 @@ function f<T>(entry: RawEntry, id: string, locale: string): T | undefined {
   return (byLocale[locale] ?? Object.values(byLocale)[0]) as T | undefined;
 }
 
-export function defaultNames(contentTypeId: string) {
-  const p = pascalCase(contentTypeId);
+/** A short, stable key for a space: its id's first 6 letters/digits, capitalised (ju3cf3ro9zjp -> Ju3cf3). */
+export function spaceNameKey(spaceId: string): string {
+  const k = spaceId.replace(/[^A-Za-z0-9]/g, '').slice(0, 6);
+  return k.charAt(0).toUpperCase() + k.slice(1);
+}
+
+// Base of every Salesforce name for a content type: PaloniaHotelDeal, or PaloniaHotelDealJu3cf3 with a space key.
+function nameBase(contentTypeId: string, nameKey?: string): string {
+  return `${pascalCase(contentTypeId)}${nameKey ?? ''}`;
+}
+
+export function defaultNames(contentTypeId: string, nameKey?: string) {
+  const p = nameBase(contentTypeId, nameKey);
   return {
     schemaName: `${p}Content`,
     pointName: `${p}_Point`,
-    ingestObjectName: contentTypeId,
+    ingestObjectName: `${contentTypeId}${nameKey ?? ''}`,
   };
 }
 
@@ -78,8 +97,8 @@ const RANKING_NAMES: Record<RankingStrategy, (p: string) => { ciName: string; da
 // which is the pair Salesforce Personalization's localization setup expects. One Recommender
 // and one Point serve every locale; the request's context.locale picks the translation.
 export function recommendationNames(contentTypeId: string, linkage?: Partial<Linkage>) {
-  const p = pascalCase(contentTypeId);
-  const obj = linkage?.ingestObjectName || contentTypeId;
+  const p = nameBase(contentTypeId, linkage?.nameKey);
+  const obj = linkage?.ingestObjectName || defaultNames(contentTypeId, linkage?.nameKey).ingestObjectName;
   const strategy = linkage?.rankingStrategy ?? 'newest';
   const ranking = RANKING_NAMES[strategy](p);
   // Provisioning writes the names it used back to the linkage; ignore one left by the other strategy.
@@ -108,7 +127,8 @@ export function engagementNames(webConnectorLabel: string) {
 
 export function parseLinkage(entry: RawEntry, locale = 'en-US'): Linkage {
   const contentTypeId = f<string>(entry, 'contentTypeId', locale) ?? '';
-  const defaults = defaultNames(contentTypeId);
+  const nameKey = f<string>(entry, 'nameKey', locale) || undefined;
+  const defaults = defaultNames(contentTypeId, nameKey);
   return {
     entryId: entry.sys.id,
     contentTypeId,
@@ -118,14 +138,16 @@ export function parseLinkage(entry: RawEntry, locale = 'en-US'): Linkage {
     fieldIds: f<string[]>(entry, 'fieldIds', locale) ?? [],
     recordScope: f<RecordScope>(entry, 'recordScope', locale) ?? 'all',
     selectedEntryIds: f<string[]>(entry, 'selectedEntryIds', locale) ?? [],
+    manualEntryIds: f<string[]>(entry, 'manualEntryIds', locale),
+    nameKey,
     schemaName: f<string>(entry, 'schemaName', locale) || defaults.schemaName,
     schemaId: f<string>(entry, 'schemaId', locale),
     pointName: f<string>(entry, 'pointName', locale) || defaults.pointName,
     pointId: f<string>(entry, 'pointId', locale),
     ingestObjectName: f<string>(entry, 'ingestObjectName', locale) || defaults.ingestObjectName,
     rankingStrategy: f<RankingStrategy>(entry, 'rankingStrategy', locale) ?? 'newest',
-    targetOrg: f<string>(entry, 'targetOrg', locale)?.trim() || undefined,
     localeCodes: f<string[]>(entry, 'localeCodes', locale) ?? [],
+    localizationLocaleCodes: f<string[]>(entry, 'localizationLocaleCodes', locale) ?? [],
     zoneName: f<string>(entry, 'zoneName', locale),
     zoneSelector: f<string>(entry, 'zoneSelector', locale),
     dloName: f<string>(entry, 'dloName', locale),
@@ -138,6 +160,22 @@ export function parseLinkage(entry: RawEntry, locale = 'en-US'): Linkage {
   };
 }
 
-export function isInScope(linkage: Linkage, entryId: string): boolean {
+/** The locales Manual makes decisions for: the selected ones, or just the default locale. */
+export function manualLocaleCodes(linkage: Pick<Linkage, 'localeCodes'>, defaultLocale: string): string[] {
+  return linkage.localeCodes.length ? linkage.localeCodes : [defaultLocale];
+}
+
+/** Recommendations scope: every published record, or the selected ones. */
+export function inRecommendationsScope(linkage: Linkage, entryId: string): boolean {
   return linkage.recordScope === 'all' || linkage.selectedEntryIds.includes(entryId);
+}
+
+/** Manual scope: the picked records (older linkages: the shared record scope). */
+export function inManualScope(linkage: Linkage, entryId: string): boolean {
+  return linkage.manualEntryIds ? linkage.manualEntryIds.includes(entryId) : inRecommendationsScope(linkage, entryId);
+}
+
+/** Whether any enabled mode syncs this record. */
+export function isInScope(linkage: Linkage, entryId: string): boolean {
+  return (linkage.syncManual && inManualScope(linkage, entryId)) || (linkage.syncRecommendations && inRecommendationsScope(linkage, entryId));
 }

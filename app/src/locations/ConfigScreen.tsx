@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ConfigAppSDK } from '@contentful/app-sdk';
-import { useSDK } from '@contentful/react-apps-toolkit';
-import { Box, Flex, Form, FormControl, Heading, Note, Paragraph, Textarea, TextInput } from '@contentful/f36-components';
+import { useCMA, useSDK } from '@contentful/react-apps-toolkit';
+import { Box, Flex, Form, FormControl, Heading, Note, Paragraph, TextInput } from '@contentful/f36-components';
+import ConnectionTest from '../components/ConnectionTest';
 
 // Read by ../../functions/lib/sfAuth.ts (readSfParams) — keep field ids in lockstep with it.
 // The Functions read Contentful config through context.cma, so no space id / CDA token is needed.
@@ -14,7 +15,6 @@ export interface AppInstallationParameters {
   D360_DATASPACE?: string;
   PROFILE_DATA_GRAPH_NAME?: string;
   D360_WEB_CONNECTOR_NAME?: string;
-  SF_ADDITIONAL_ORGS?: string;
 }
 
 const DEFAULTS: AppInstallationParameters = {
@@ -27,13 +27,20 @@ const SECRET_HELP = "Secret — can't be displayed once saved. Leave blank to ke
 
 const ConfigScreen = () => {
   const [parameters, setParameters] = useState<AppInstallationParameters>(DEFAULTS);
+  // What's on the installation now (secrets blank); the connection test runs against this.
+  const [saved, setSaved] = useState<AppInstallationParameters>(DEFAULTS);
+  const [installed, setInstalled] = useState(false);
   const sdk = useSDK<ConfigAppSDK>();
+  const cma = useCMA();
 
   const onConfigure = useCallback(async () => {
     const currentState = await sdk.app.getCurrentState();
     // Secret-type params are write-only — getParameters() never returns their real value, so the
     // form renders them blank even when saved. Omit blanks so an untouched Secret keeps its value.
-    const toSubmit = Object.fromEntries(Object.entries(parameters).filter(([, value]) => value !== '' && value !== undefined));
+    // One installation = one Salesforce org: drop the retired per-sync org list if an old install still has it.
+    const toSubmit = Object.fromEntries(
+      Object.entries(parameters).filter(([key, value]) => key !== 'SF_ADDITIONAL_ORGS' && value !== '' && value !== undefined),
+    );
     return {
       parameters: toSubmit,
       targetState: currentState,
@@ -44,12 +51,25 @@ const ConfigScreen = () => {
     sdk.app.onConfigure(() => onConfigure());
   }, [sdk, onConfigure]);
 
+  // After a successful save the form is the saved state again (typed secrets are now stored).
+  const paramsRef = useRef(parameters);
+  paramsRef.current = parameters;
+  useEffect(() => {
+    sdk.app.onConfigurationCompleted((err) => {
+      if (err) return;
+      setInstalled(true);
+      setSaved(paramsRef.current);
+    });
+  }, [sdk]);
+
   useEffect(() => {
     (async () => {
       const currentParameters = await sdk.app.getParameters<AppInstallationParameters>();
       if (currentParameters) {
         setParameters({ ...DEFAULTS, ...currentParameters });
+        setSaved({ ...DEFAULTS, ...currentParameters });
       }
+      setInstalled(await sdk.app.isInstalled());
       sdk.app.setReady();
     })();
   }, [sdk]);
@@ -135,21 +155,13 @@ const ConfigScreen = () => {
             label to reuse it — provisioning only adds the catalog event fields it needs — or a new name to have it created.
           </FormControl.HelpText>
         </FormControl>
-
-        <FormControl>
-          <FormControl.Label>Additional orgs (JSON)</FormControl.Label>
-          <Textarea
-            rows={4}
-            value={parameters.SF_ADDITIONAL_ORGS ?? ''}
-            onChange={set('SF_ADDITIONAL_ORGS')}
-            placeholder={'{"site": {"instanceUrl": "https://…my.salesforce.com", "clientId": "…", "clientSecret": "…", "profileDataGraphName": "…"}}'}
-          />
-          <FormControl.HelpText>
-            Optional. Other orgs a sync can target by key (the sync's Target org). Unset fields use the defaults, not this installation's
-            values. {SECRET_HELP}
-          </FormControl.HelpText>
-        </FormControl>
       </Form>
+
+      <ConnectionTest
+        cma={cma}
+        ids={installed && sdk.ids.app ? { spaceId: sdk.ids.space, environmentId: sdk.ids.environment, appDefinitionId: sdk.ids.app } : null}
+        unsaved={JSON.stringify(parameters) !== JSON.stringify(saved)}
+      />
 
       <Flex marginTop="spacingM">
         <Note variant="primary">

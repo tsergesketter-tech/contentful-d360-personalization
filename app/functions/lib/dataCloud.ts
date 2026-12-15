@@ -26,7 +26,7 @@
  * "Data Graph not found", DMO / CI -> 404.
  */
 import type { DcDataType } from './fieldMapping';
-import { CONNECT_API_VERSION, SSOT_API_VERSION, sfFetch, type CdpSession, type SfSession } from './sfAuth';
+import { CONNECT_API_VERSION, SSOT_API_VERSION, SfApiError, sfFetch, type CdpSession, type SfSession } from './sfAuth';
 
 const PUSH_BATCH = 100; // keeps each streaming request well under the payload size limit
 const DELETE_BATCH = 200;
@@ -35,9 +35,21 @@ function ingestUrl(cdp: CdpSession, sourceName: string, objectName: string) {
   return `${cdp.tenantUrl}/api/v1/ingest/sources/${encodeURIComponent(sourceName)}/${encodeURIComponent(objectName)}`;
 }
 
+// The Ingestion API 404s on a schema object with no data stream on it (status "Available", not
+// "In Use"): Provision stopped before creating that stream.
+async function ingestFetch(cdp: CdpSession, url: string, init: Parameters<typeof sfFetch>[2], objectName: string) {
+  try {
+    return await sfFetch(cdp, url, init);
+  } catch (e) {
+    if (e instanceof SfApiError && e.status === 404)
+      throw new Error(`${e.message} — "${objectName}" has no data stream yet; run Provision on the Page again to finish the pipeline.`);
+    throw e;
+  }
+}
+
 export async function pushRows(cdp: CdpSession, sourceName: string, objectName: string, rows: Record<string, unknown>[]): Promise<number> {
   for (let i = 0; i < rows.length; i += PUSH_BATCH) {
-    await sfFetch(cdp, ingestUrl(cdp, sourceName, objectName), { method: 'POST', body: { data: rows.slice(i, i + PUSH_BATCH) } });
+    await ingestFetch(cdp, ingestUrl(cdp, sourceName, objectName), { method: 'POST', body: { data: rows.slice(i, i + PUSH_BATCH) } }, objectName);
   }
   return rows.length;
 }
@@ -48,7 +60,7 @@ export async function deleteRows(cdp: CdpSession, sourceName: string, objectName
       .slice(i, i + DELETE_BATCH)
       .map(encodeURIComponent)
       .join(',');
-    await sfFetch(cdp, `${ingestUrl(cdp, sourceName, objectName)}?ids=${chunk}`, { method: 'DELETE' });
+    await ingestFetch(cdp, `${ingestUrl(cdp, sourceName, objectName)}?ids=${chunk}`, { method: 'DELETE' }, objectName);
   }
   return ids.length;
 }

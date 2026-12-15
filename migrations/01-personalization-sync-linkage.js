@@ -75,8 +75,16 @@ module.exports = function (migration) {
     .localized(false)
     .validations([{ in: ['newest', 'mostEngaged'] }])
     .defaultValue({ 'en-US': 'newest' });
-  linkage.createField('targetOrg').name('Target org (SF_ADDITIONAL_ORGS key)').type('Symbol').localized(false);
-  linkage.createField('localeCodes').name('Decision locales').type('Array').items({ type: 'Symbol' }).localized(false);
+  linkage.createField('localeCodes').name('Manual decision locales (blank = default locale)').type('Array').items({ type: 'Symbol' }).localized(false);
+  linkage
+    .createField('localizationLocaleCodes')
+    .name('Recommendations localization locales (blank = all)')
+    .type('Array')
+    .items({ type: 'Symbol' })
+    .localized(false);
+  linkage.createField('manualEntryIds').name('Manual records').type('Array').items({ type: 'Symbol' }).localized(false);
+  // Space key in the Salesforce names this linkage creates (two spaces can share one org).
+  linkage.createField('nameKey').name('Salesforce name key (space)').type('Symbol').localized(false);
   linkage.createField('zoneName').name('Website content zone name').type('Symbol').localized(false);
   linkage.createField('zoneSelector').name('Website content zone CSS selector').type('Symbol').localized(false);
   linkage.createField('dloName').name('DLO developer name').type('Symbol').localized(false);
@@ -107,7 +115,7 @@ module.exports = function (migration) {
     helpText: 'Exact content type API id, e.g. travelOffer.',
   });
   linkage.changeFieldControl('recordScope', 'builtin', 'radio', {
-    helpText: '"all" syncs every published entry; "selected" syncs only the entry ids listed below.',
+    helpText: 'Recommendations: "all" syncs every published entry; "selected" syncs only the entry ids listed below. Manual uses Manual records.',
   });
   linkage.changeFieldControl('lastError', 'builtin', 'multipleLine');
 };

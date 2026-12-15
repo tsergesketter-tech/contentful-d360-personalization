@@ -151,6 +151,16 @@ function toWireDecision(d: Decision) {
  * targeting (`criteria`) and recommender links set in the Personalization UI are preserved.
  * Read-modify-write via `updatePoint`, which re-reads and retries while another update holds the Point.
  */
+// Salesforce rejects a Point with more decisions than this (400 "Maximum number of Personalization
+// Decisions exceeded"); Draft decisions count too.
+export const MAX_POINT_DECISIONS = 25;
+const tooManyDecisions = (pointName: string, n: number) =>
+  new Error(
+    `Point ${pointName} would have ${n} decisions (one per record per locale, plus retired Draft ones; Salesforce allows ` +
+      `${MAX_POINT_DECISIONS}). Retired decisions can't be deleted, so pick fewer Manual records or locales, or rename the ` +
+      'Personalization Point (Advanced) to start a fresh one. For more records, use Recommendations.'
+  );
+
 export async function upsertPointDecisions(
   session: SfSession,
   params: SfParams,
@@ -167,6 +177,7 @@ export async function upsertPointDecisions(
   const pointId = await findPointId(session, input.pointName);
   if (!pointId) {
     if (!input.upserts.length) return { id: '', created: false, upserted: 0, retired: 0 };
+    if (input.upserts.length > MAX_POINT_DECISIONS) throw tooManyDecisions(input.pointName, input.upserts.length);
     const res = await sfFetch(session, `${base(session)}/personalization-points`, {
       method: 'POST',
       body: {
@@ -212,6 +223,7 @@ export async function upsertPointDecisions(
         retired += 1;
       }
     }
+    if (byName.size > MAX_POINT_DECISIONS) throw tooManyDecisions(input.pointName, byName.size);
     return input.upserts.length || retired ? [...byName.values()] : null;
   });
   return { id: pointId, created: false, upserted: input.upserts.length, retired };

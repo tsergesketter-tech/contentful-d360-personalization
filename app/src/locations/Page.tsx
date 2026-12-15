@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PageAppSDK } from '@contentful/app-sdk';
 import { useCMA, useSDK } from '@contentful/react-apps-toolkit';
 import {
@@ -40,7 +40,9 @@ import {
 import {
   defaultNames,
   LINKAGE_CONTENT_TYPE,
+  manualLocaleCodes,
   parseLinkage,
+  spaceNameKey,
   recommendationNames,
   type Linkage,
   type RankingStrategy,
@@ -48,13 +50,24 @@ import {
 } from '../../functions/lib/linkage';
 import { callAppAction, type AppActionIds } from '../lib/appActions';
 import RecordPicker from '../components/RecordPicker';
+import LocalePicker from '../components/LocalePicker';
+import { MAX_POINT_DECISIONS } from '../../functions/lib/personalization';
 import PipelinePanel, { type PipelineStep } from '../components/PipelinePanel';
+import TestPanel from '../components/TestPanel';
+import InstallProgress, { type Phase, type PhaseState } from '../components/InstallProgress';
+import type { TestResult } from '../../functions/lib/testDecision';
 import TrackingPanel, { type WebInfo } from '../components/TrackingPanel';
 import { MANUAL_FIXED_ATTRIBUTES, TRACKING_CONTENT_TYPE } from '../../functions/lib/tracking';
 import { buildRecommendationsEmbed, type EmbedMode } from '../../functions/lib/embed';
 
+// Provision rounds per click; each stops at its own time budget (provisionRecommendations.ts).
+const MAX_PROVISION_ROUNDS = 30;
+
 // The content types backing this app's own config are never sync targets.
 const ADMIN_CONTENT_TYPES = new Set([LINKAGE_CONTENT_TYPE, TRACKING_CONTENT_TYPE]);
+// Linkage fields added by migrations/04.
+const REQUIRED_LINKAGE_FIELDS = ['localizationLocaleCodes', 'manualEntryIds', 'nameKey'];
+const MAX_BACKFILL_ROUNDS = 200;
 
 type Draft = {
   syncManual: boolean;
@@ -66,17 +79,22 @@ type Draft = {
   pointName: string;
   ingestObjectName: string;
   rankingStrategy: RankingStrategy;
-  targetOrg: string;
   localeCodes: string[];
+  localizationLocaleCodes: string[];
+  manualEntryIds: string[];
+  // Space key baked into Salesforce names; undefined for older linkages (legacy names).
+  nameKey?: string;
   zoneName: string;
   zoneSelector: string;
   dataGraphName: string;
   recommenderName: string;
 };
 
-function draftFrom(contentType: ContentTypeProps, linkage?: Linkage): Draft {
+function draftFrom(contentType: ContentTypeProps, defaultLocale: string, spaceKey: string, localeCodes: string[], linkage?: Linkage): Draft {
   const eligible = (contentType.fields as ContentTypeField[]).filter(isEligibleField).map((f) => f.id);
-  const names = defaultNames(contentType.sys.id);
+  // New linkages get the space key; existing ones keep the names their Salesforce objects already have.
+  const nameKey = linkage ? linkage.nameKey : spaceKey;
+  const names = defaultNames(contentType.sys.id, nameKey);
   return {
     syncManual: linkage ? linkage.syncManual : true,
     syncRecommendations: linkage ? linkage.syncRecommendations : false,
@@ -87,8 +105,12 @@ function draftFrom(contentType: ContentTypeProps, linkage?: Linkage): Draft {
     pointName: linkage?.pointName ?? names.pointName,
     ingestObjectName: linkage?.ingestObjectName ?? names.ingestObjectName,
     rankingStrategy: linkage?.rankingStrategy ?? 'newest',
-    targetOrg: linkage?.targetOrg ?? '',
-    localeCodes: linkage?.localeCodes ?? [],
+    // Drop codes for locales the space no longer has.
+    localeCodes: manualLocaleCodes({ localeCodes: (linkage?.localeCodes ?? []).filter((c) => localeCodes.includes(c)) }, defaultLocale),
+    localizationLocaleCodes: linkage?.localizationLocaleCodes ?? [],
+    // Older linkages: their selected records, if any; empty is filled in by the auto-pick.
+    manualEntryIds: linkage?.manualEntryIds ?? (linkage?.recordScope === 'selected' ? linkage.selectedEntryIds : []),
+    nameKey,
     zoneName: linkage?.zoneName ?? '',
     zoneSelector: linkage?.zoneSelector ?? '',
     dataGraphName: linkage?.dataGraphName ?? '',
@@ -111,9 +133,10 @@ function linkageFields(contentTypeId: string, d: Draft, isActive: boolean) {
     pointName: v(d.pointName.trim()),
     ingestObjectName: v(d.ingestObjectName.trim()),
     rankingStrategy: v(d.rankingStrategy),
-    // Cleared values must be written as blank, not skipped, or the old value would survive the merge.
-    targetOrg: v(d.targetOrg.trim() || undefined),
     localeCodes: v(d.localeCodes),
+    localizationLocaleCodes: v(d.localizationLocaleCodes),
+    manualEntryIds: v(d.manualEntryIds),
+    nameKey: d.nameKey ? v(d.nameKey) : undefined,
     // Cleared zones must be written as blank, not skipped, or the old value would survive the merge.
     zoneName: v(d.zoneName.trim() || undefined),
     zoneSelector: v(d.zoneSelector.trim() || undefined),
@@ -138,18 +161,30 @@ const Page = () => {
   const sdk = useSDK<PageAppSDK>();
   const cma = useCMA();
   const defaultLocale = sdk.locales.default;
+  const spaceLocales = useMemo(
+    () => sdk.locales.available.map((code) => ({ code, name: sdk.locales.names[code] ?? code })),
+    [sdk.locales],
+  );
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [contentTypes, setContentTypes] = useState<ContentTypeProps[]>([]);
   const [linkageEntries, setLinkageEntries] = useState<EntryProps[]>([]);
+  // Spaces that haven't run migrations/04 lack the linkage fields this version writes.
+  const [needsMigration, setNeedsMigration] = useState(false);
+  // Content types whose Manual records were auto-picked this session, and what was picked.
+  const autoPicked = useRef(new Set<string>());
+  const [autoPickNote, setAutoPickNote] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [syncFilter, setSyncFilter] = useState<'all' | 'synced' | 'unsynced'>('all');
 
   const [selectedContentTypeId, setSelectedContentTypeId] = useState<string | null>(null);
+  const selectedContentTypeIdRef = useRef<string | null>(null);
+  selectedContentTypeIdRef.current = selectedContentTypeId;
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
-  const [progress, setProgress] = useState<string[]>([]);
+  const [phases, setPhases] = useState<Phase[]>([]);
+  const [pipelineRound, setPipelineRound] = useState(1);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pipelineSteps, setPipelineSteps] = useState<PipelineStep[] | null>(null);
   // The site's web connector as the last most-engaged pipeline check saw it (connector-wide).
@@ -169,6 +204,9 @@ const Page = () => {
         cma.entry.getMany({ query: { content_type: LINKAGE_CONTENT_TYPE, limit: 1000, 'sys.archivedAt[exists]': false } }),
       ]);
       setContentTypes(ctRes.items.filter((ct) => !ADMIN_CONTENT_TYPES.has(ct.sys.id)));
+      const linkageType = ctRes.items.find((ct) => ct.sys.id === LINKAGE_CONTENT_TYPE);
+      const has = new Set(linkageType?.fields.map((f) => f.id));
+      setNeedsMigration(!REQUIRED_LINKAGE_FIELDS.every((id) => has.has(id)));
       setLinkageEntries(linkageRes.items);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -218,8 +256,9 @@ const Page = () => {
 
   const selectContentType = (ct: ContentTypeProps | null) => {
     setSelectedContentTypeId(ct?.sys.id ?? null);
-    setDraft(ct ? draftFrom(ct, linkageByContentType.get(ct.sys.id)?.linkage) : null);
-    setProgress([]);
+    setAutoPickNote(null);
+    setDraft(ct ? draftFrom(ct, defaultLocale, spaceNameKey(sdk.ids.space), sdk.locales.available, linkageByContentType.get(ct.sys.id)?.linkage) : null);
+    setPhases([]);
     setActionError(null);
     setPipelineSteps(null);
   };
@@ -241,11 +280,55 @@ const Page = () => {
     return existing.linkage.fieldIds.filter((id) => !now.has(id));
   }, [existing, draft]);
 
+  // Manual needs picked records: start with the most recently updated published ones that fit the
+  // Point (25 decisions / locales). Once per content type per visit, and only while none are picked.
+  const autoPickCount = draft ? Math.floor(MAX_POINT_DECISIONS / Math.max(1, draft.localeCodes.length)) : 0;
+  const needsAutoPick = !!draft?.syncManual && draft.manualEntryIds.length === 0 && !!selectedContentTypeId && !autoPicked.current.has(selectedContentTypeId);
+  useEffect(() => {
+    if (!needsAutoPick || !selectedContentTypeId) return;
+    autoPicked.current.add(selectedContentTypeId);
+    const ctId = selectedContentTypeId;
+    cma.entry
+      .getMany({
+        query: {
+          content_type: ctId,
+          limit: autoPickCount,
+          order: '-sys.updatedAt',
+          'sys.publishedAt[exists]': true,
+          'sys.archivedAt[exists]': false,
+        },
+      })
+      .then((r) => {
+        const picked = r.items.map((e) => e.sys.id);
+        setDraft((d) => (d && d.manualEntryIds.length === 0 && selectedContentTypeIdRef.current === ctId ? { ...d, manualEntryIds: picked } : d));
+        setAutoPickNote(
+          picked.length
+            ? `Picked the ${picked.length} most recently updated of ${r.total} published record(s). Adjust below.`
+            : 'No published records yet.'
+        );
+      })
+      .catch(() => undefined);
+  }, [cma, needsAutoPick, selectedContentTypeId, autoPickCount]);
+
+  // Manual decisions this sync would put on its Point (records x locales).
+  const manualDecisionCount = draft?.syncManual ? draft.manualEntryIds.length * draft.localeCodes.length : null;
+
   const validation = useMemo(() => {
     if (!draft) return null;
     if (!draft.syncManual && !draft.syncRecommendations) return 'Choose at least one sync mode.';
     if (!draft.fieldIds.length) return 'Select at least one field.';
-    if (draft.recordScope === 'selected' && !draft.selectedEntryIds.length) return 'Select at least one record, or sync all records.';
+    if (needsMigration) return 'This space needs migrations/04-linkage-drop-target-org.js before syncs can be saved.';
+    if (draft.syncManual && !draft.manualEntryIds.length) return 'Pick at least one Manual record.';
+    if (draft.syncManual && !draft.localeCodes.length) return 'Select at least one locale for Manual content.';
+    if (draft.syncRecommendations && draft.recordScope === 'selected' && !draft.selectedEntryIds.length) {
+      return 'Select at least one Recommendations record, or sync all published.';
+    }
+    if (manualDecisionCount !== null && manualDecisionCount > MAX_POINT_DECISIONS) {
+      return (
+        `Manual would make ${manualDecisionCount} decisions (records × locales); a Personalization Point holds ${MAX_POINT_DECISIONS}. ` +
+        'Pick fewer records or locales, or use Recommendations: it serves every record and locale from one Point.'
+      );
+    }
     if (!API_NAME.test(draft.schemaName)) return 'Content schema name must be an API name (letters, digits, underscores).';
     if (draft.syncManual && !API_NAME.test(draft.pointName)) return 'Personalization Point name must be an API name.';
     if (draft.syncRecommendations && !/^[A-Za-z][A-Za-z0-9_]*$/.test(draft.ingestObjectName)) {
@@ -253,10 +336,25 @@ const Page = () => {
     }
     if (!!draft.zoneName.trim() !== !!draft.zoneSelector.trim()) return 'Set both the zone name and CSS selector, or neither.';
     return null;
-  }, [draft]);
+  }, [draft, manualDecisionCount, needsMigration]);
 
   const patch = (p: Partial<Draft>) => setDraft((d) => (d ? { ...d, ...p } : d));
-  const log = (line: string) => setProgress((prev) => [...prev, line]);
+  // Save & sync progress: one row per phase (InstallProgress). `startPhases` resets the stepper.
+  const startPhases = (list: Omit<Phase, 'state'>[]) => setPhases(list.map((p) => ({ ...p, state: 'waiting' })));
+  const setPhase = (id: string, state: PhaseState, detail?: string) =>
+    setPhases((prev) => prev.map((p) => (p.id === id ? { ...p, state, detail } : p)));
+  // Runs one phase: running -> done (with the result line) or error (and rethrows to stop the flow).
+  const phase = async <T,>(id: string, work: () => Promise<T>, done: (r: T) => string | undefined) => {
+    setPhase(id, 'running');
+    try {
+      const r = await work();
+      setPhase(id, 'done', done(r));
+      return r;
+    } catch (e) {
+      setPhase(id, 'error', e instanceof Error ? e.message : String(e));
+      throw e;
+    }
+  };
 
   const saveLinkage = async (d: Draft, isActive: boolean): Promise<string> => {
     if (!selectedContentTypeId) throw new Error('No content type selected.');
@@ -273,52 +371,95 @@ const Page = () => {
     return created.sys.id;
   };
 
-  const runBackfill = async (linkageEntryId: string) => {
-    if (!ids) return;
-    log('Syncing published records...');
-    const res = await callAppAction(cma, ids, 'backfillContentType', { linkageEntryId });
-    const parts = [`${res.totalEntries ?? 0} entr${res.totalEntries === 1 ? 'y' : 'ies'} in scope`];
-    if (res.manual) parts.push(`${res.manual.upserted} decision(s) upserted, ${res.manual.retired} retired`);
-    if (res.recommendations) parts.push(`${res.recommendations.pushed} ingest row(s) pushed`);
-    log(`Synced: ${parts.join('; ')}.`);
+  const backfillSummary = (res: any) => {
+    const parts: string[] = [];
+    if (res.manual) parts.push(`Manual: ${res.manualRecords} record(s), ${res.manual.upserted} decision(s) upserted, ${res.manual.retired} retired`);
+    if (res.recommendations) parts.push(`Recommendations: ${res.recRecords} record(s), ${res.recommendations.pushed} ingest row(s) pushed`);
+    return parts.length ? `${parts.join('; ')}.` : 'Nothing to sync.';
   };
+
+  // Backfill is paged (the Worker's subrequest cap): Manual first, then Recommendations a page at a
+  // time. Keep calling with the returned cursor and add the rounds up.
+  const backfillUntilDone = async (linkageEntryId: string) => {
+    const total = { manualRecords: 0, recRecords: 0, manual: undefined as any, recommendations: undefined as any };
+    let cursor: string | undefined;
+    for (let round = 1; round <= MAX_BACKFILL_ROUNDS; round++) {
+      const res: any = await callAppAction(cma, ids!, 'backfillContentType', { linkageEntryId, cursor });
+      if (res.round === 'manual') total.manualRecords += res.totalEntries ?? 0;
+      else total.recRecords += res.totalEntries ?? 0;
+      if (res.manual) total.manual = res.manual;
+      if (res.recommendations) {
+        total.recommendations = {
+          pushed: (total.recommendations?.pushed ?? 0) + res.recommendations.pushed,
+          deleted: (total.recommendations?.deleted ?? 0) + res.recommendations.deleted,
+        };
+      }
+      if (res.more) setPhase('sync', 'running', `${total.manualRecords + total.recRecords} record(s) so far…`);
+      if (!res.more) return total;
+      cursor = res.cursor;
+    }
+    throw new Error(`Backfill still going after ${MAX_BACKFILL_ROUNDS} rounds; run Sync again to continue.`);
+  };
+  const runBackfill = (linkageEntryId: string) => phase('sync', () => backfillUntilDone(linkageEntryId), backfillSummary);
+
+  // Provision stops at its time budget (`more`) so it never hits the Function timeout; keep calling
+  // until it's through. A timeout that still slips through is treated the same: every step is
+  // idempotent, so the next round resumes. Capped so a step that can never finish doesn't loop.
+  // Each round also stops at a request budget (the Worker's subrequest cap) and returns the step
+  // it reached as `resumeFrom`; the status walk is paged the same way.
+  const provisionUntilDone = async (linkageEntryId: string, operation: 'status' | 'provision' = 'provision') => {
+    let res: any = null;
+    let resumeFrom: string | undefined;
+    for (let round = 1; round <= MAX_PROVISION_ROUNDS; round++) {
+      setPipelineRound(round);
+      try {
+        res = await callAppAction(cma, ids!, 'provisionRecommendations', { linkageEntryId, operation, resumeFrom });
+        resumeFrom = res.resumeFrom;
+      } catch (e) {
+        if (!/\(timeout\)/i.test(e instanceof Error ? e.message : String(e)) || round === MAX_PROVISION_ROUNDS) throw e;
+        continue;
+      }
+      setPipelineSteps(res.steps);
+      if (res.web) setWeb(res.web);
+      if (!res.more) return res;
+    }
+    return res;
+  };
+  const pipelineSummary = (res: any) =>
+    res?.ready
+      ? 'Ready.'
+      : res?.more
+      ? `Still going after ${MAX_PROVISION_ROUNDS} rounds. Click "Finish setup" to continue.`
+      : 'Some steps are waiting on Salesforce. Click "Finish setup" in a minute; rows are pushed anyway.';
 
   const handleSaveAndSync = async () => {
     if (!draft || validation || !ids) return;
     setBusy(true);
     setActionError(null);
-    setProgress([]);
+    startPhases([
+      { id: 'save', label: 'Save sync configuration' },
+      { id: 'schema', label: `Content schema ${draft.schemaName}` },
+      ...(draft.syncRecommendations ? [{ id: 'pipeline', label: 'Recommendations pipeline' }] : []),
+      { id: 'sync', label: 'Sync published entries' },
+    ]);
+    setPipelineSteps(null);
     try {
-      log('Saving sync configuration...');
-      const linkageEntryId = await saveLinkage(draft, true);
-
-      log(`Creating/updating content schema ${draft.schemaName}...`);
-      const schema = await callAppAction(cma, ids, 'createContentSchema', { linkageEntryId });
-      log(
-        schema.created
-          ? `Created content schema ${draft.schemaName} with ${schema.added.length} attribute(s).`
-          : `Content schema ${draft.schemaName}: ${schema.added.length} attribute(s) added${
-              schema.retained.length ? `; kept ${schema.retained.join(', ')} (Salesforce won't remove attributes)` : ''
-            }.`
+      const linkageEntryId = await phase('save', () => saveLinkage(draft, true), () => undefined);
+      await phase(
+        'schema',
+        () => callAppAction(cma, ids, 'createContentSchema', { linkageEntryId }),
+        (schema) =>
+          schema.created
+            ? `Created with ${schema.added.length} attribute(s).`
+            : `${schema.added.length} attribute(s) added${
+                schema.retained.length ? `; kept ${schema.retained.join(', ')} (Salesforce won't remove attributes)` : ''
+              }.`
       );
-
-      if (draft.syncRecommendations) {
-        // Provision is idempotent: creates only what's missing, so it doubles as the status check.
-        log('Setting up Recommendations (ingest schema, DLO/DMO, Calculated Insight, Data Graph, Recommender, Point)...');
-        const pipeline = await callAppAction(cma, ids, 'provisionRecommendations', { linkageEntryId, operation: 'provision' });
-        setPipelineSteps(pipeline.steps);
-        if (pipeline.web) setWeb(pipeline.web);
-        log(
-          pipeline.ready
-            ? 'Recommendations pipeline is ready.'
-            : 'Some Recommendations steps are waiting on Salesforce. Click "Finish setup" in a minute; rows are pushed anyway.'
-        );
-      }
-
+      if (draft.syncRecommendations) await phase('pipeline', () => provisionUntilDone(linkageEntryId), pipelineSummary);
       await runBackfill(linkageEntryId);
       await loadAll();
-    } catch (e) {
-      setActionError(e instanceof Error ? e.message : String(e));
+    } catch {
+      // The failed phase shows the error.
       await loadAll();
     } finally {
       setBusy(false);
@@ -329,12 +470,12 @@ const Page = () => {
     if (!existing || !ids) return;
     setBusy(true);
     setActionError(null);
-    setProgress([]);
+    startPhases([{ id: 'sync', label: 'Sync published entries' }]);
     try {
       await runBackfill(existing.entry.sys.id);
       await loadAll();
-    } catch (e) {
-      setActionError(e instanceof Error ? e.message : String(e));
+    } catch {
+      // Shown on the phase.
     } finally {
       setBusy(false);
     }
@@ -344,12 +485,16 @@ const Page = () => {
     if (!existing || !draft) return;
     setBusy(true);
     setActionError(null);
+    startPhases([{ id: 'stop', label: 'Stop sync' }]);
     try {
-      await saveLinkage(draft, false);
-      setProgress(['Sync stopped. Content already in Salesforce is left as-is (decisions stay Live, ingest rows stay in the DLO).']);
+      await phase(
+        'stop',
+        () => saveLinkage(draft, false),
+        () => 'Content already in Salesforce is left as-is (decisions stay Live, ingest rows stay in the DLO).'
+      );
       await loadAll();
-    } catch (e) {
-      setActionError(e instanceof Error ? e.message : String(e));
+    } catch {
+      // Shown on the phase.
     } finally {
       setBusy(false);
     }
@@ -360,20 +505,41 @@ const Page = () => {
     setBusy(true);
     setActionError(null);
     try {
-      const res = await callAppAction(cma, ids, 'provisionRecommendations', { linkageEntryId: existing.entry.sys.id, operation });
-      setPipelineSteps(res.steps);
-      if (res.web) setWeb(res.web);
+      if (operation === 'provision') {
+        startPhases([{ id: 'pipeline', label: 'Recommendations pipeline' }]);
+        await phase('pipeline', () => provisionUntilDone(existing.entry.sys.id), pipelineSummary);
+      } else {
+        await provisionUntilDone(existing.entry.sys.id, 'status');
+      }
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : String(e));
+      if (operation === 'status') setActionError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  // Read-only, so it leaves `busy` alone; the panel shows its own spinner.
+  const runTest = async (locale: string, individualId: string): Promise<TestResult | null> => {
+    if (!existing || !ids) return null;
+    setActionError(null);
+    try {
+      const res = await callAppAction(cma, ids, 'provisionRecommendations', {
+        linkageEntryId: existing.entry.sys.id,
+        operation: 'test',
+        locale: sfLocale(locale),
+        ...(individualId.trim() ? { individualId: individualId.trim() } : {}),
+      });
+      return res.test as TestResult;
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+      return null;
     }
   };
 
   const handleDownloadYaml = () => {
     if (!selectedContentType || !draft) return;
     const fields = deriveSyncFields(selectedContentType as unknown as ContentTypeLike, draft.fieldIds);
-    const names = recommendationNames(selectedContentType.sys.id, { ingestObjectName: draft.ingestObjectName });
+    const names = recommendationNames(selectedContentType.sys.id, { ingestObjectName: draft.ingestObjectName, nameKey: draft.nameKey });
     download(
       `${draft.ingestObjectName}.yaml`,
       buildIngestOpenApiYaml({ root: names.root.objectName, localization: names.localization.objectName }, fields)
@@ -576,42 +742,93 @@ const Page = () => {
                   </Box>
                 </Grid>
 
-                <Box marginTop="spacingM">
-                  <Flex gap="spacingL" alignItems="center">
-                    <Text fontWeight="fontWeightMedium">Records</Text>
-                    <Radio
-                      id="scope-all"
-                      name="record-scope"
-                      value="all"
-                      isChecked={draft.recordScope === 'all'}
+                {draft.syncManual && (
+                  <Box marginTop="spacingM">
+                    <Text fontWeight="fontWeightMedium">Manual records</Text>
+                    <Text as="p" fontColor="gray600" fontSize="fontSizeS" marginBottom="spacingXs">
+                      {autoPickNote ?? 'Each picked record becomes a targeted decision on the Point.'}
+                    </Text>
+                    <RecordPicker
+                      contentType={selectedContentType}
+                      defaultLocale={defaultLocale}
+                      selectedIds={draft.manualEntryIds}
+                      onChange={(manualEntryIds) => patch({ manualEntryIds })}
                       isDisabled={busy}
-                      onChange={() => patch({ recordScope: 'all' })}
-                    >
-                      All published
-                    </Radio>
-                    <Radio
-                      id="scope-selected"
-                      name="record-scope"
-                      value="selected"
-                      isChecked={draft.recordScope === 'selected'}
-                      isDisabled={busy}
-                      onChange={() => patch({ recordScope: 'selected' })}
-                    >
-                      Only selected
-                    </Radio>
-                  </Flex>
-                  {draft.recordScope === 'selected' && (
+                    />
                     <Box marginTop="spacingS">
-                      <RecordPicker
-                        contentType={selectedContentType}
+                      <LocalePicker
+                        label="Manual locales"
+                        locales={spaceLocales}
                         defaultLocale={defaultLocale}
-                        selectedIds={draft.selectedEntryIds}
-                        onChange={(selectedEntryIds) => patch({ selectedEntryIds })}
+                        selected={draft.localeCodes}
+                        onChange={(localeCodes) => patch({ localeCodes })}
                         isDisabled={busy}
                       />
                     </Box>
-                  )}
-                </Box>
+                    <Text as="p" fontColor="gray600" fontSize="fontSizeS" marginTop="spacing2Xs">
+                      {draft.manualEntryIds.length} record(s) × {draft.localeCodes.length} locale(s) = {manualDecisionCount} of{' '}
+                      {MAX_POINT_DECISIONS} decisions
+                      {existing?.linkage.pointId ? ', plus any retired (Draft) decisions already on the Point' : ''}. More than that? Use
+                      Recommendations.
+                    </Text>
+                  </Box>
+                )}
+
+                {draft.syncRecommendations && (
+                  <Box marginTop="spacingM">
+                    <Flex gap="spacingL" alignItems="center">
+                      <Text fontWeight="fontWeightMedium">Recommendations records</Text>
+                      <Radio
+                        id="scope-all"
+                        name="record-scope"
+                        value="all"
+                        isChecked={draft.recordScope === 'all'}
+                        isDisabled={busy}
+                        onChange={() => patch({ recordScope: 'all' })}
+                      >
+                        All published
+                      </Radio>
+                      <Radio
+                        id="scope-selected"
+                        name="record-scope"
+                        value="selected"
+                        isChecked={draft.recordScope === 'selected'}
+                        isDisabled={busy}
+                        onChange={() => patch({ recordScope: 'selected' })}
+                      >
+                        Only selected
+                      </Radio>
+                    </Flex>
+                    {draft.recordScope === 'selected' && (
+                      <Box marginTop="spacingS">
+                        <RecordPicker
+                          contentType={selectedContentType}
+                          defaultLocale={defaultLocale}
+                          selectedIds={draft.selectedEntryIds}
+                          onChange={(selectedEntryIds) => patch({ selectedEntryIds })}
+                          isDisabled={busy}
+                        />
+                      </Box>
+                    )}
+                    <Box marginTop="spacingS">
+                      <LocalePicker
+                        label="Localizations"
+                        allowAll
+                        locales={spaceLocales.filter((l) => l.code !== defaultLocale)}
+                        defaultLocale={defaultLocale}
+                        selected={draft.localizationLocaleCodes}
+                        onChange={(localizationLocaleCodes) => patch({ localizationLocaleCodes })}
+                        // The default locale always gets its row, so [default] means "no other localizations".
+                        noneValue={[defaultLocale]}
+                        isDisabled={busy}
+                      />
+                    </Box>
+                    <Text as="p" fontColor="gray600" fontSize="fontSizeS" marginTop="spacing2Xs">
+                      Every record is sent in {sdk.locales.names[defaultLocale] ?? defaultLocale} (the root row), plus a localization row for
+                      each locale ticked here that has its own translation.
+                    </Text>
+                  </Box>
+                )}
 
                 <Box marginTop="spacingM">
                   <Accordion>
@@ -662,7 +879,7 @@ const Page = () => {
                       )}
                     </Accordion.Item>
 
-                    <Accordion.Item title="Advanced: Salesforce names, locales, tracking zone">
+                    <Accordion.Item title="Advanced: Salesforce names, tracking zone">
                       <Grid columns="1fr 1fr" columnGap="spacingM">
                         <FormControl>
                           <FormControl.Label>Content schema</FormControl.Label>
@@ -673,38 +890,15 @@ const Page = () => {
                           />
                           {existing?.linkage.schemaId && <FormControl.HelpText>Fixed once the schema exists.</FormControl.HelpText>}
                         </FormControl>
-                        <FormControl>
-                          <FormControl.Label>Target org</FormControl.Label>
-                          <TextInput
-                            value={draft.targetOrg}
-                            placeholder="This installation's org"
-                            isDisabled={busy}
-                            onChange={(e) => patch({ targetOrg: e.target.value })}
-                          />
-                          <FormControl.HelpText>A key from the app's Additional orgs setting.</FormControl.HelpText>
-                        </FormControl>
                         {draft.syncManual && (
-                          <>
-                            <FormControl>
-                              <FormControl.Label>Personalization Point (manual)</FormControl.Label>
-                              <TextInput
-                                value={draft.pointName}
-                                isDisabled={busy || !!existing?.linkage.pointId}
-                                onChange={(e) => patch({ pointName: e.target.value })}
-                              />
-                            </FormControl>
-                            <FormControl>
-                              <FormControl.Label>Decision locales</FormControl.Label>
-                              <TextInput
-                                value={draft.localeCodes.join(', ')}
-                                placeholder="All locales"
-                                isDisabled={busy}
-                                onChange={(e) =>
-                                  patch({ localeCodes: e.target.value.split(',').map((x) => x.trim()).filter(Boolean) })
-                                }
-                              />
-                            </FormControl>
-                          </>
+                          <FormControl>
+                            <FormControl.Label>Personalization Point (manual)</FormControl.Label>
+                            <TextInput
+                              value={draft.pointName}
+                              isDisabled={busy || !!existing?.linkage.pointId}
+                              onChange={(e) => patch({ pointName: e.target.value })}
+                            />
+                          </FormControl>
                         )}
                         {draft.syncRecommendations && (
                           <>
@@ -778,6 +972,18 @@ const Page = () => {
                 </Card>
               )}
 
+              {existingActive && existing && (existing.linkage.syncRecommendations || existing.linkage.syncManual) && (
+                <Card marginBottom="spacingM">
+                  <TestPanel
+                    key={selectedContentTypeId}
+                    locales={spaceLocales}
+                    defaultLocale={defaultLocale}
+                    busy={busy}
+                    onTest={runTest}
+                  />
+                </Card>
+              )}
+
               {embeds && embeds.length > 0 && embedTab && (
                 <Card marginBottom="spacingM">
                   <Heading as="h3">Add it to your site</Heading>
@@ -808,14 +1014,9 @@ const Page = () => {
                 </Card>
               )}
 
-              {(progress.length > 0 || busy) && (
+              {phases.length > 0 && (
                 <Box marginBottom="spacingS">
-                  {progress.map((line, i) => (
-                    <Flex key={i} gap="spacingXs" alignItems="center">
-                      {busy && i === progress.length - 1 && <Spinner size="small" />}
-                      <Text>{line}</Text>
-                    </Flex>
-                  ))}
+                  <InstallProgress phases={phases} pipelineSteps={pipelineSteps} pipelineRound={pipelineRound} />
                 </Box>
               )}
               {actionError && (

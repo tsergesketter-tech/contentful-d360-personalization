@@ -23,11 +23,10 @@ export type SfParams = {
   // Label of the site's Data Cloud Web connector (one site per connector); created if missing.
   // Only the most-engaged ranking uses it.
   webConnectorName: string;
-  // Key into SF_ADDITIONAL_ORGS when the linkage targets an org other than the installation's.
-  targetOrg?: string;
 };
 
-export function readSfParams(context: FunctionEventContext, targetOrg?: string): SfParams {
+// One app installation = one Salesforce org: every content type in the space syncs to it.
+export function readSfParams(context: FunctionEventContext): SfParams {
   const p = (context.appInstallationParameters ?? {}) as Record<string, string | undefined>;
   const params: SfParams = {
     instanceUrl: (p.SF_INSTANCE_URL ?? '').replace(/\/+$/, ''),
@@ -39,49 +38,18 @@ export function readSfParams(context: FunctionEventContext, targetOrg?: string):
     profileDataGraphName: p.PROFILE_DATA_GRAPH_NAME || 'Real_Time_Individuals',
     webConnectorName: (p.D360_WEB_CONNECTOR_NAME ?? '').trim(),
   };
-  return targetOrg ? additionalOrgParams(p.SF_ADDITIONAL_ORGS, targetOrg, params) : params;
-}
-
-type AdditionalOrg = Partial<SfParams>;
-
-/**
- * A linkage can sync to a different org than the installation's (e.g. a site's demo org) by naming
- * a key of the secret SF_ADDITIONAL_ORGS install param, a JSON object of
- * `{ "<key>": { instanceUrl, clientId, clientSecret, dataSpace?, profileDataGraphName?, ... } }`.
- * Unset fields fall back to the defaults, not to the installation's org. An unknown key returns
- * params with no credentials, so `missingSfParams` reports it.
- */
-function additionalOrgParams(raw: string | undefined, key: string, installation: SfParams): SfParams {
-  let orgs: Record<string, AdditionalOrg> = {};
-  try {
-    orgs = raw ? JSON.parse(raw) : {};
-  } catch {
-    // reported below as an unknown org
-  }
-  const org = orgs[key];
-  if (!org) return { ...installation, instanceUrl: '', clientId: '', clientSecret: '', targetOrg: key };
-  return {
-    instanceUrl: (org.instanceUrl ?? '').replace(/\/+$/, ''),
-    clientId: org.clientId ?? '',
-    clientSecret: org.clientSecret ?? '',
-    ingestSourceName: org.ingestSourceName || 'Contentful',
-    ingestConnectionId: org.ingestConnectionId ?? '',
-    dataSpace: org.dataSpace || 'default',
-    profileDataGraphName: org.profileDataGraphName || 'Real_Time_Individuals',
-    webConnectorName: (org.webConnectorName ?? '').trim(),
-    targetOrg: key,
-  };
+  return params;
 }
 
 export function missingSfParams(params: SfParams): string | null {
   const missing = (['instanceUrl', 'clientId', 'clientSecret'] as const).filter((k) => !params[k]);
   if (!missing.length) return null;
-  return params.targetOrg
-    ? `Salesforce org "${params.targetOrg}" is not configured in SF_ADDITIONAL_ORGS (missing ${missing.join(', ')}).`
-    : `Salesforce connection is not configured on this app installation (missing ${missing.join(', ')}).`;
+  return `Salesforce connection is not configured on this app installation (missing ${missing.join(', ')}).`;
 }
 
-export type SfSession = { instanceUrl: string; accessToken: string };
+// `requests` counts sfFetch calls made with this session; Provision reads it to stay under the
+// Worker's per-invocation subrequest cap.
+export type SfSession = { instanceUrl: string; accessToken: string; requests?: number };
 export type CdpSession = { tenantUrl: string; accessToken: string };
 
 async function postForm(url: string, form: Record<string, string>): Promise<any> {
@@ -124,7 +92,12 @@ export class SfApiError extends Error {
   }
 }
 
-export async function sfFetch(session: { accessToken: string }, url: string, init: { method?: string; body?: unknown } = {}): Promise<any> {
+export async function sfFetch(
+  session: { accessToken: string; requests?: number },
+  url: string,
+  init: { method?: string; body?: unknown } = {}
+): Promise<any> {
+  session.requests = (session.requests ?? 0) + 1;
   const res = await fetch(url, {
     method: init.method ?? 'GET',
     headers: {

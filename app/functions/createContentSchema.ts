@@ -27,7 +27,7 @@ export const handler: FunctionEventHandler<FunctionTypeEnum.AppActionCall> = asy
   const env = envOf(context);
   try {
     const linkage = await loadLinkage(env, linkageEntryId);
-    const sf = readSfParams(context, linkage.targetOrg);
+    const sf = readSfParams(context);
     const missing = missingSfParams(sf);
     if (missing) return { ok: false, error: missing };
     const contentType = await loadContentType(env, linkage.contentTypeId);

@@ -99,6 +99,11 @@ describe('fieldMapping', () => {
     ]);
   });
 
+  it("emits localization rows only for the linkage's selected locales", () => {
+    const fields = deriveSyncFields(contentType, ['headline']);
+    expect(entryToLocalizationRows(entry, fields, locales, assetUrls, ['de-DE']).map((r) => r.locale_c)).toEqual(['de_DE']);
+  });
+
   it('emits no localization row for an untranslated locale or without localized fields', () => {
     const enOnly: EntryLike = { ...entry, fields: { ...entry.fields, headline: { 'en-US': 'Escape to the Coast' } } };
     const fields = deriveSyncFields(contentType, ['headline']);

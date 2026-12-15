@@ -22,7 +22,15 @@ import {
   type LocaleLike,
   type SyncField,
 } from './fieldMapping';
-import { LINKAGE_CONTENT_TYPE, parseLinkage, recommendationNames, type Linkage } from './linkage';
+import {
+  inManualScope,
+  inRecommendationsScope,
+  LINKAGE_CONTENT_TYPE,
+  manualLocaleCodes,
+  parseLinkage,
+  recommendationNames,
+  type Linkage,
+} from './linkage';
 import { upsertPointDecisions, type Decision } from './personalization';
 import { deleteRows, pushRows } from './dataCloud';
 import { getCdpSession, getCoreSession, type SfParams } from './sfAuth';
@@ -113,6 +121,8 @@ async function resolveAssetUrls(env: Env, entries: EntryLike[], fields: SyncFiel
   const assetIds = [...new Set(entries.flatMap((e) => collectAssetIds(e, fields)))];
   const urls = new Map<string, string>();
   for (let i = 0; i < assetIds.length; i += PAGE_SIZE) {
+    // The CMA client has no published-assets read, so this is the asset's current file. A draft
+    // file swap can reach the site early; entries themselves are read as published.
     const res = await env.cma.asset.getMany({
       ...ids(env),
       query: { 'sys.id[in]': assetIds.slice(i, i + PAGE_SIZE).join(','), limit: PAGE_SIZE },
@@ -125,19 +135,27 @@ async function resolveAssetUrls(env: Env, entries: EntryLike[], fields: SyncFiel
   return urls;
 }
 
-export async function listPublishedEntries(env: Env, contentTypeId: string): Promise<EntryLike[]> {
-  const out: EntryLike[] = [];
-  for (let skip = 0; ; skip += PAGE_SIZE) {
-    const page = await env.cma.entry.getMany({
-      ...ids(env),
-      query: { content_type: contentTypeId, limit: PAGE_SIZE, skip, 'sys.archivedAt[exists]': false },
-    });
-    // Draft-only entries have nothing live; changed-since-publish entries sync their draft fields
-    // here — acceptable for a backfill, the next publish event corrects it.
-    out.push(...page.items.filter((e: any) => e.sys.publishedVersion != null));
-    if (page.items.length < PAGE_SIZE) break;
-  }
-  return out;
+/**
+ * One page of published entries, as published (the CMA's /public/entries): an entry with unpublished
+ * edits contributes its live version, never the draft. `entryIds` limits the page to those records.
+ * Ordered by id so skip-based paging is stable across rounds.
+ */
+export async function listPublishedEntries(
+  env: Env,
+  contentTypeId: string,
+  opts: { skip?: number; limit?: number; entryIds?: string[] } = {}
+): Promise<{ items: EntryLike[]; total: number }> {
+  const res = await env.cma.entry.getPublished({
+    ...ids(env),
+    query: {
+      content_type: contentTypeId,
+      limit: opts.limit ?? PAGE_SIZE,
+      skip: opts.skip ?? 0,
+      order: 'sys.id',
+      ...(opts.entryIds ? { 'sys.id[in]': opts.entryIds.join(',') } : {}),
+    },
+  });
+  return { items: res.items, total: res.total };
 }
 
 export type SyncResult = {
@@ -155,21 +173,32 @@ export async function syncEntries(
     // Backfill only: retire any decision this app made earlier that isn't in `upserts` (covers
     // entries dropped from a "selected" scope or unpublished while the app was offline).
     retireUnlistedDecisions?: boolean;
+    // Which enabled modes to run (default both); backfill runs them in separate rounds.
+    only?: 'manual' | 'recommendations';
+    // Already-loaded space locales (saves a request).
+    locales?: LocaleLike[];
   }
 ): Promise<SyncResult> {
-  const [contentType, locales] = await Promise.all([loadContentType(env, linkage.contentTypeId), loadLocales(env)]);
+  const [contentType, locales] = await Promise.all([loadContentType(env, linkage.contentTypeId), input.locales ?? loadLocales(env)]);
   const fields = deriveSyncFields(contentType, linkage.fieldIds);
-  const assetUrls = await resolveAssetUrls(env, input.upserts, fields);
+  const runManual = linkage.syncManual && input.only !== 'recommendations';
+  const runRecommendations = linkage.syncRecommendations && input.only !== 'manual';
+  // Each mode syncs only its own records.
+  const manualUpserts = runManual ? input.upserts.filter((e) => inManualScope(linkage, e.sys.id)) : [];
+  const recUpserts = runRecommendations ? input.upserts.filter((e) => inRecommendationsScope(linkage, e.sys.id)) : [];
+  const defaultCode = locales.find((l) => l.default)?.code ?? locales[0]?.code ?? 'en-US';
+  const assetUrls = await resolveAssetUrls(env, [...new Set([...manualUpserts, ...recUpserts])], fields);
   const core = await getCoreSession(sf);
   const result: SyncResult = {};
   // Manual and Recommendations are independent: one failing (e.g. a busy Point) mustn't stop the other.
   const failures: string[] = [];
 
-  if (linkage.syncManual) {
+  if (runManual && (manualUpserts.length || input.retireEntryIds.length || input.retireUnlistedDecisions)) {
     try {
       const upserts: Decision[] = [];
-      const decisionLocales = linkage.localeCodes.length ? locales.filter((l) => linkage.localeCodes.includes(l.code)) : locales;
-      for (const entry of input.upserts) {
+      const manualCodes = manualLocaleCodes(linkage, defaultCode);
+      const decisionLocales = locales.filter((l) => manualCodes.includes(l.code));
+      for (const entry of manualUpserts) {
         const display = contentType.displayField ? entry.fields[contentType.displayField] : undefined;
         for (const { code } of decisionLocales) {
           const title = String(display?.[code] ?? Object.values(display ?? {})[0] ?? entry.sys.id);
@@ -184,7 +213,11 @@ export async function syncEntries(
           });
         }
       }
-      const retireNames = input.retireEntryIds.flatMap((id) => locales.map((l) => decisionName(id, l.code)));
+      const retireNames = [
+        ...input.retireEntryIds.flatMap((id) => locales.map((l) => decisionName(id, l.code))),
+        // Upserted entries: retire decisions for locales that are no longer selected.
+        ...manualUpserts.flatMap((e) => locales.filter((l) => !manualCodes.includes(l.code)).map((l) => decisionName(e.sys.id, l.code))),
+      ];
       const res = await upsertPointDecisions(core, sf, {
         pointName: linkage.pointName,
         pointLabel: `${contentType.name} (Contentful)`,
@@ -199,18 +232,20 @@ export async function syncEntries(
     }
   }
 
-  if (linkage.syncRecommendations) {
+  if (runRecommendations && (recUpserts.length || input.retireEntryIds.length)) {
     try {
       const cdp = await getCdpSession(core);
       const names = recommendationNames(linkage.contentTypeId, linkage);
-      const rootRows = input.upserts.map((entry) => entryToRootRow(entry, fields, locales, assetUrls));
-      const locRows = input.upserts.flatMap((entry) => entryToLocalizationRows(entry, fields, locales, assetUrls));
+      const rootRows = recUpserts.map((entry) => entryToRootRow(entry, fields, locales, assetUrls));
+      // A localization selection always keeps the default locale's own row.
+      const locCodes = linkage.localizationLocaleCodes.length ? [defaultCode, ...linkage.localizationLocaleCodes] : [];
+      const locRows = recUpserts.flatMap((entry) => entryToLocalizationRows(entry, fields, locales, assetUrls, locCodes));
       const allLocIds = (id: string) => locales.map((l) => localizationId(id, l.code));
       const pushedLocIds = new Set(locRows.map((r) => String(r.LocalizationId_c)));
       const locDeleteIds = [
         ...input.retireEntryIds.flatMap(allLocIds),
         // Upserted entries: drop rows for locales that no longer have their own content.
-        ...input.upserts.flatMap((e) => allLocIds(e.sys.id)).filter((id) => !pushedLocIds.has(id)),
+        ...recUpserts.flatMap((e) => allLocIds(e.sys.id)).filter((id) => !pushedLocIds.has(id)),
       ];
       const push = (object: string, rows: Record<string, unknown>[]) =>
         rows.length ? pushRows(cdp, sf.ingestSourceName, object, rows as any) : Promise.resolve(0);

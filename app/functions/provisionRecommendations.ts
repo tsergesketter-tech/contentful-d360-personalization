@@ -88,6 +88,7 @@ import {
 import { getCoreSession, missingSfParams, readSfParams, type SfParams, type SfSession } from './lib/sfAuth';
 import { envOf, loadContentType, loadLinkage, updateLinkageFields } from './lib/sync';
 import { engagementNames, recommendationNames, type Linkage } from './lib/linkage';
+import { testDecisions, type TestPoint } from './lib/testDecision';
 import { attributeField, CATALOG_ATTRIBUTES, CATALOG_EVENT, CATALOG_EVENT_FIELDS, CATALOG_EVENT_LABEL } from './lib/tracking';
 
 type StepState = 'done' | 'missing' | 'created' | 'pending' | 'error';
@@ -95,6 +96,10 @@ export type Step = { id: string; label: string; state: StepState; detail?: strin
 
 export type PipelineResult = {
   ready: boolean;
+  // Stopped at the time or request budget with steps left; call again with `resumeFrom`.
+  more: boolean;
+  // First step this round didn't reach; pass it back so the next round skips the steps before it.
+  resumeFrom?: string;
   steps: Step[];
   names: ReturnType<typeof recommendationNames>;
   // mostEngaged: the site's web connector, once found or created. `catalogSchemaReady` = its
@@ -152,7 +157,12 @@ export async function runPipeline(
   sf: SfParams,
   linkage: Linkage,
   contentType: ContentTypeLike,
-  create: boolean
+  create: boolean,
+  // Epoch ms after which no new create starts; the caller runs Provision again for the rest.
+  deadline?: number,
+  // A step id from the previous round's `resumeFrom`: every step before it is reported done
+  // without being checked again (their checks are what used up that round's budget).
+  resumeFrom?: string
 ): Promise<PipelineResult> {
   const names = recommendationNames(linkage.contentTypeId, linkage);
   const syncFields = deriveSyncFields(contentType, linkage.fieldIds);
@@ -163,13 +173,45 @@ export async function runPipeline(
   const label = contentType.name;
   const steps: Step[] = [];
   let blocked = false;
+  let outOfTime = false;
+  let stoppedAt: string | undefined;
+  let skipping = !!resumeFrom;
+  const skipped = new Set<string>();
+  // Steps that did real work this round; the first one always runs so a round can't stall.
+  let worked = 0;
+  const overBudget = (cost: number) =>
+    worked > 0 && ((deadline !== undefined && Date.now() > deadline) || (core.requests ?? 0) + cost > PROVISION_REQUEST_LIMIT);
+  const stopHere = (id: string, stepLabel: string) => {
+    steps.push({ id, label: stepLabel, state: 'pending', detail: 'Next round continues from here.' });
+    stoppedAt = id;
+    blocked = outOfTime = true;
+    return false;
+  };
 
   // One step: `exists` checks, `make` creates. Returns whether the step is now in place.
-  const step = async (id: string, stepLabel: string, exists: () => Promise<boolean>, make?: () => Promise<void>) => {
+  // `always` steps are checked even when resuming (later steps need what they look up).
+  const step = async (
+    id: string,
+    stepLabel: string,
+    exists: () => Promise<boolean>,
+    make?: () => Promise<void>,
+    opts: { checkCost?: number; makeCost?: number; always?: boolean } = {}
+  ) => {
     if (blocked) {
       steps.push({ id, label: stepLabel, state: 'missing' });
       return false;
     }
+    if (skipping && id === resumeFrom) skipping = false;
+    if (skipping && !opts.always) {
+      skipped.add(id);
+      steps.push({ id, label: stepLabel, state: 'done' });
+      return true;
+    }
+    if (!opts.always && overBudget(opts.checkCost ?? CHECK_COST)) return stopHere(id, stepLabel);
+    // The round's first real step also gets to create: stopping there would hand the next round
+    // the same step at the same cost, forever.
+    const firstOfRound = !opts.always && worked === 0;
+    if (!opts.always) worked++;
     try {
       if (await exists()) {
         steps.push({ id, label: stepLabel, state: 'done' });
@@ -179,6 +221,9 @@ export async function runPipeline(
         steps.push({ id, label: stepLabel, state: 'missing' });
         blocked = create;
         return false;
+      }
+      if (!firstOfRound && overBudget(opts.makeCost ?? MAKE_COST)) {
+        return stopHere(id, stepLabel);
       }
       await make();
       steps.push({ id, label: stepLabel, state: 'created' });
@@ -200,34 +245,38 @@ export async function runPipeline(
     async () => !!(found = await findIngestConnection(core, sf.ingestSourceName)),
     async () => {
       found = await createIngestConnection(core, sf.ingestSourceName);
-    }
+    },
+    { always: true }
   );
   const connection = found as IngestConnection | null;
-  if (!connection) return { ready: false, steps, names };
+  if (!connection) return { ready: false, more: outOfTime, resumeFrom: stoppedAt, steps, names };
+
+  // One read serves both tables; re-read only after a PUT changes it.
+  let ingestSchemas: any = null;
+  const readIngestSchemas = async () => (ingestSchemas ??= await getConnectionSchemas(core, connection.id));
 
   for (const table of TABLES) {
     const t = names[table];
     const primaryKey = primaryKeyField(table);
     const tableLabel = `${label}${TABLE_LABEL[table]}`;
 
-    let schemaInUse = false;
     await step(
       `ingestSchema:${table}`,
       `Ingest schema object "${t.objectName}"`,
       async () => {
-        const s = findIngestSchema(await getConnectionSchemas(core, connection.id), t.objectName);
-        schemaInUse = s?.availabilityStatus === 'In Use';
+        const s = findIngestSchema(await readIngestSchemas(), t.objectName);
         const have = new Set((s?.fields ?? []).map((f: any) => f.name));
         return !!s && fields[table].every((f) => have.has(f.name));
       },
       async () => {
         await upsertIngestSchema(core, connection.id, t.objectName, fields[table]);
+        ingestSchemas = null;
       }
     );
     // Registered fields can never be retyped or removed (even on an unused object, and an object
     // dropped from the set comes back on the next PUT), so every later step uses the registered type.
     if (!blocked) {
-      const registered = findIngestSchema(await getConnectionSchemas(core, connection.id), t.objectName);
+      const registered = findIngestSchema(await readIngestSchemas(), t.objectName);
       const types = new Map<string, any>((registered?.fields ?? []).map((f: any) => [f.name, f.dataType]));
       fields[table] = fields[table].map((f) => ({ ...f, dataType: types.get(f.name) ?? f.dataType }));
     }
@@ -245,7 +294,7 @@ export async function runPipeline(
     await step(
       `dataStream:${table}`,
       `Data stream ${connection.label} → ${t.objectName}`,
-      async () => schemaInUse,
+      async () => findIngestSchema(await readIngestSchemas(), t.objectName)?.availabilityStatus === 'In Use',
       async () => {
         await createIngestDataStream(core, {
           label: `${connection.label}_${t.objectName}`,
@@ -323,6 +372,8 @@ export async function runPipeline(
     let web: WebConnection | null = null;
     let stream: WebDataStream | null = null;
     let catalogSchemaReady = false;
+    // The stream lookup is the walk's costliest check; refetch only if the step above changed it.
+    let streamChanged = false;
 
     await step(
       'webConnector',
@@ -330,7 +381,8 @@ export async function runPipeline(
       async () => !!(web = await findWebConnection(core, sf.webConnectorName)),
       async () => {
         web = await createWebConnection(core, sf.webConnectorName);
-      }
+      },
+      { always: true }
     );
     await step(
       'catalogSchema',
@@ -349,6 +401,7 @@ export async function runPipeline(
         catalogSchemaReady = true;
       }
     );
+    if (skipped.has('catalogSchema')) catalogSchemaReady = true;
     await step(
       'engagementStream',
       `Data stream ${sf.webConnectorName} → ${CATALOG_EVENT} events`,
@@ -358,12 +411,15 @@ export async function runPipeline(
         return !!stream && isCatalog(stream.events) && !lackingColumns(stream).length;
       },
       async () => {
+        streamChanged = true;
         // New fields on an already-streamed event need syncSchema to reach the DLO.
         if (!stream)
           await createWebDataStream(core, sf.dataSpace, { name: e.streamName, connectionDevName: web!.name, events: [CATALOG_EVENT] });
         else if (!isCatalog(stream.events)) await patchWebDataStream(core, stream.name, { addEvents: [CATALOG_EVENT] });
         else await patchWebDataStream(core, stream.name, { syncSchema: true });
-      }
+      },
+      // The create is one stream POST or PATCH.
+      { checkCost: STREAM_LOOKUP_COST, makeCost: 2 }
     );
     await step(
       'engagementDmo',
@@ -389,7 +445,7 @@ export async function runPipeline(
       `Mapping ${sf.webConnectorName} events → ${e.dmoName}`,
       async () => {
         if (!web) return false;
-        stream = await findWebDataStream(core, web);
+        if (!stream || streamChanged) stream = await findWebDataStream(core, web);
         const mappings = await getDmoMappings(core, sf.dataSpace, e.dmoName).catch((err) =>
           err?.status === 404 ? null : Promise.reject(err)
         );
@@ -405,7 +461,9 @@ export async function runPipeline(
           dmoName: e.dmoName,
           pairs: ENGAGEMENT_FIELDS.map((f) => [`${webDloColumn(stream!.dloFields, CATALOG_EVENT, f.source)}__c`, `${f.name}__c`]),
         });
-      }
+      },
+      // Re-reads the stream when this round skipped engagementStream or that step changed it.
+      { checkCost: stream && !streamChanged ? CHECK_COST : STREAM_LOOKUP_COST + 1 }
     );
     // TODO(verify): one engagement DMO related to several content types' roots on the same field.
     await step(
@@ -569,27 +627,68 @@ export async function runPipeline(
     }
   );
 
+  // A resumeFrom that matched no step (e.g. the ranking changed): everything was skipped, so walk again from the top.
+  // (Not when an always-run step blocked before resumeFrom was reached: that's a real stop.)
+  if (skipping && !blocked) return { ready: false, more: true, resumeFrom: undefined, steps, names, web: engagement?.web };
   const ready = steps.every((s) => s.state === 'done' || s.state === 'created');
-  return { ready, steps, names, web: engagement?.web };
+  return { ready, more: outOfTime, resumeFrom: stoppedAt, steps, names, web: engagement?.web };
 }
+
+// Contentful kills a Function that runs too long ("failed (timeout)"). Stop starting new creates
+// well before that; checks are fast (~5s for a full walk), creates are the slow part.
+const PROVISION_BUDGET_MS = 15_000;
+// Contentful Functions run as Cloudflare Workers with a per-invocation subrequest cap ("Too many
+// subrequests"). It's lower than Cloudflare's documented 50: wkl086 (2026-12-15) failed at about
+// the 20th request, a full 17-request status walk plus the handler's own calls. Salesforce
+// requests per round stay under PROVISION_REQUEST_LIMIT; the handler adds ~3 (CMA reads, token
+// exchange), plus 2 for the linkage write on the final round.
+const PROVISION_REQUEST_LIMIT = 13;
+const CHECK_COST = 2;
+// SOQL for candidates plus up to 10 data-stream reads (findWebDataStream).
+const STREAM_LOOKUP_COST = 11;
+// Largest create: Point update with a verify read (and the Data Graph's CI fallback read).
+const MAKE_COST = 6;
 
 export const handler: FunctionEventHandler<FunctionTypeEnum.AppActionCall> = async (
   event: AppActionRequest,
   context: FunctionEventContext
 ) => {
-  const { linkageEntryId, operation = 'status' } = (event.body ?? {}) as { linkageEntryId?: string; operation?: string };
+  const started = Date.now();
+  const {
+    linkageEntryId,
+    operation = 'status',
+    locale,
+    individualId,
+    resumeFrom,
+  } = (event.body ?? {}) as { linkageEntryId?: string; operation?: string; locale?: string; individualId?: string; resumeFrom?: string };
   if (!linkageEntryId) return { ok: false, error: 'linkageEntryId is required' };
 
   const env = envOf(context);
   try {
     const linkage = await loadLinkage(env, linkageEntryId);
-    const sf = readSfParams(context, linkage.targetOrg);
+    const sf = readSfParams(context);
     const missing = missingSfParams(sf);
     if (missing) return { ok: false, error: missing };
     const core = await getCoreSession(sf);
+
+    // Runtime check only: request the linkage's Point(s) as the site would. No pipeline walk.
+    if (operation === 'test') {
+      const points: TestPoint[] = [
+        ...(linkage.syncRecommendations
+          ? [{ pointName: recommendationNames(linkage.contentTypeId, linkage).pointName, mode: 'recommendations' as const }]
+          : []),
+        ...(linkage.syncManual ? [{ pointName: linkage.pointName, mode: 'manual' as const }] : []),
+      ];
+      if (!points.length) return { ok: false, error: 'This content type has no Point to test.' };
+      return { ok: true, test: await testDecisions(core, points, { locale, individualId }) };
+    }
+
     const contentType = await loadContentType(env, linkage.contentTypeId);
-    const res = await runPipeline(core, sf, linkage, contentType, operation === 'provision');
-    await updateLinkageFields(env, linkageEntryId, {
+    const provision = operation === 'provision';
+    const res = await runPipeline(core, sf, linkage, contentType, provision, started + PROVISION_BUDGET_MS, resumeFrom);
+    // Mid-walk rounds don't know the overall state yet; skip the write (and its 2 requests).
+    if (!res.more)
+      await updateLinkageFields(env, linkageEntryId, {
       status: res.ready ? 'ready' : 'pending',
       dloName: res.names.root.dloName,
       dmoName: res.names.root.dmoName,

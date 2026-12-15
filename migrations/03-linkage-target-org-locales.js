@@ -1,15 +1,16 @@
 /**
- * Adds per-linkage org targeting and Manual-decision locale scoping to an existing
- * personalizationSyncLinkage content type (new spaces get both from 01).
+ * Legacy upgrade (superseded by 04): added per-linkage org targeting and Manual locale scoping.
+ * Safe to run on any space: it only adds fields that aren't there, and adds nothing once 04 has
+ * run. New spaces don't need it.
  *
  *   npx contentful space migration --space-id $CF_SPACE_ID --environment-id master \
  *       migrations/03-linkage-target-org-locales.js
  */
-module.exports = function (migration) {
+module.exports = async function (migration, { makeRequest }) {
+  const ct = await makeRequest({ method: 'GET', url: '/content_types/personalizationSyncLinkage' });
+  const has = new Set(ct.fields.map((f) => f.id));
+  if (has.has('nameKey')) return; // already on the 04 shape
   const linkage = migration.editContentType('personalizationSyncLinkage');
-  linkage.createField('targetOrg').name('Target org (SF_ADDITIONAL_ORGS key)').type('Symbol').localized(false);
-  linkage.createField('localeCodes').name('Decision locales').type('Array').items({ type: 'Symbol' }).localized(false);
-  linkage.changeFieldControl('targetOrg', 'builtin', 'singleLine', {
-    helpText: "Blank = the app installation's org; otherwise a key of the SF_ADDITIONAL_ORGS install param.",
-  });
+  if (!has.has('targetOrg')) linkage.createField('targetOrg').name('Target org (retired)').type('Symbol').localized(false);
+  if (!has.has('localeCodes')) linkage.createField('localeCodes').name('Decision locales').type('Array').items({ type: 'Symbol' }).localized(false);
 };

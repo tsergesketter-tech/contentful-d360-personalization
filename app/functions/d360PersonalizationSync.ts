@@ -53,11 +53,11 @@ export const handler: FunctionEventHandler<FunctionTypeEnum.AppEventHandler> = a
   if (!linkage) return; // not a synced content type (includes the linkage content type itself)
   if (!linkage.syncManual && !linkage.syncRecommendations) return;
   if (!isInScope(linkage, entryId)) {
-    console.log(`skipped: ${entryId} is outside the selected record scope for ${contentTypeId}`);
+    console.log(`skipped: ${entryId} is outside the Manual and Recommendations record scopes for ${contentTypeId}`);
     return;
   }
 
-  const sf = readSfParams(context, linkage.targetOrg);
+  const sf = readSfParams(context);
   const missing = missingSfParams(sf);
   if (missing) {
     console.error(missing);
@@ -70,11 +70,11 @@ export const handler: FunctionEventHandler<FunctionTypeEnum.AppEventHandler> = a
       retireEntryIds: eventType === 'publish' ? [] : [entryId],
     });
     console.log(`synced ${eventType} ${contentTypeId}/${entryId}`, JSON.stringify(result));
-    await updateLinkageFields(env, linkage.entryId, {
-      lastSyncedAt: new Date().toISOString(),
-      lastError: '',
-      ...(linkage.status === 'error' ? { status: 'ready' } : {}),
-    });
+    // Only clear a previous error: the linkage write is 2 of the invocation's ~20 requests, and a
+    // publish already uses about 15 when both modes are on.
+    if (linkage.status === 'error') {
+      await updateLinkageFields(env, linkage.entryId, { status: 'ready', lastError: '', lastSyncedAt: new Date().toISOString() });
+    }
   } catch (err) {
     const message = `${eventType} ${entryId}: ${(err as Error).message}`;
     console.error('Personalization sync failed', message);

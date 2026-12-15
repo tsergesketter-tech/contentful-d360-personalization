@@ -5,10 +5,13 @@ Contentful app that syncs content types into **Salesforce Personalization** (Dat
 For each synced content type, an editor picks:
 
 1. **Sync modes**, one or both checkboxes:
-   - **Manual content.** Each record (per locale) becomes a decision on a Personalization Point. The decision's `attributeValues` are filled from the entry's fields, and targeting is done in Salesforce.
+   - **Manual content.** Each picked record, in each picked locale, becomes a decision on a Personalization Point. The decision's `attributeValues` are filled from the entry's fields, and targeting is done in Salesforce. A Point holds 25 decisions, so Manual is for a hand-picked set: the Page pre-picks the most recently updated published records that fit (25 ÷ locales).
    - **Recommendations.** Each record is streamed through the shared Ingestion API connector as one **root** row (default-locale values) plus one **localization** row per locale that has its own translation. Each table goes DLO → DMO; the two DMOs are related on `EntryId` and joined in the item Data Graph, where one Recommender ranks the items. One Point serves every locale: Salesforce Personalization's localization setup swaps in the translated fields from the request's locale.
 2. **Fields.** The selected fields become the content schema's attributes and the Ingestion API schema's fields. A content schema is always created, whichever modes are chosen.
-3. **Records.** Either all published entries, or a hand-picked selection.
+3. **Records.** Manual always uses its picked records. Recommendations uses either all published entries or a hand-picked selection.
+4. **Locales.** Manual locales (default: the space's default locale). Recommendations localizations (default: all); the default locale's rows are always sent.
+
+One app installation talks to one Salesforce org. Every Salesforce object a new sync creates carries a key from the space id (`PaloniaHotelDealJu3cf3_Point`), so two spaces can sync the same content type into one org without sharing objects. Syncs created before the key existed keep their unkeyed names. Contentful environments of the same space share the key, so don't point a sandbox environment's installation at a production org.
 
 After that, every publish, unpublish, or delete in Contentful syncs automatically.
 
@@ -20,7 +23,7 @@ Entry.publish / unpublish / delete
         ▼
 d360PersonalizationSync
   ├─ look up the active personalizationSyncLinkage for the entry's content type (via context.cma)
-  ├─ skip if the entry is outside the record scope
+  ├─ skip if the entry is outside both modes' record scopes
   └─ lib/sync.ts
        ├─ Manual content:  GET Point → merge decisions by name → PUT full set
        │                   publish → Live (fields overwritten, targeting preserved)
@@ -32,7 +35,7 @@ d360PersonalizationSync
                                                                        locales whose translation was removed
 ```
 
-The same engine backs the **backfill** App Action. The Page runs a backfill when a content type is first linked, when its field or record selection changes, and when you click "Re-sync Now".
+The same engine backs the **backfill** App Action. The Page runs a backfill when a content type is first linked, when its field or record selection changes, and when you click "Re-sync Now". Backfill reads entries as published (`/public/entries`), so unpublished edits never reach Salesforce; asset files are still read in their current version. It runs in rounds, because a Function invocation may make only about 20 requests: one round for the Manual records, then one round per page of Recommendations records, sized to the number of localized locales. The Page keeps calling with the returned `cursor` until it's done.
 
 ### Field and key conventions
 
@@ -45,7 +48,7 @@ Every synced content type shares one Ingestion API connection, labelled `Content
 | (fixed, localization) | —                        | `LocalizationId_c` = `{entryId}_{en_US}` (primary key), `EntryId_c`, `locale_c` (Salesforce-style `en_US`), `PublishedAt_c` |                 | `locale__c`   |
 
 - The root carries every selected field; the localization table carries only the **localized** ones. Within a localization row, an untranslated field carries Contentful's fallback value (Salesforce leaves a blank field blank; it only falls back to the root when the whole row is missing).
-- A locale gets a localization row only if the entry has its own value in at least one localized field.
+- A locale gets a localization row only if the entry has its own value in at least one localized field. The sync's **Recommendations localizations** setting (blank = all) limits which locales get a localization row; the default locale's rows are always sent. Rows for a locale you deselect are deleted on the next sync.
 
 - Decision names are `E_{entryId}_{locale}`, made API-name safe.
 - Asset links are resolved to `https:` file URLs.
@@ -122,6 +125,7 @@ app/
     lib/                           fieldMapping, linkage, tracking, embed, sync engine, Salesforce clients
 migrations/01-personalization-sync-linkage.js
 migrations/02-personalization-tracking-config.js
+migrations/03, 04                   upgrades for spaces created before locale scoping / app-level org
 scripts/                           local dev runners: run-pipeline, push-entries, decide
 ```
 
@@ -132,8 +136,10 @@ scripts/                           local dev runners: run-pipeline, push-entries
    npx contentful space migration --space-id $CF_SPACE_ID --environment-id master migrations/01-personalization-sync-linkage.js
    npx contentful space migration --space-id $CF_SPACE_ID --environment-id master migrations/02-personalization-tracking-config.js
    ```
+   Spaces created before the per-mode locale settings (their linkage type has a `targetOrg` field) also need `migrations/04-linkage-drop-target-org.js`.
 2. In `app/`, run `npm install`, then `npm run create-app-definition`. Add the Page and App Configuration locations.
    - Declare the installation parameters `SF_CLIENT_ID` and `SF_CLIENT_SECRET` as **Secret**. The other parameters are listed in `ConfigScreen.tsx`.
+   - One installation talks to one Salesforce org. To sync a space to a different org, change that space's installation config.
    - Every parameter must be declared on the app definition, `D360_WEB_CONNECTOR_NAME` included. An undeclared one fails the install save with 422 `The property "…" is not expected`.
 3. Fix the hosts in `allowNetworks` to match your target org. The manifest currently lists the orgfarm core host and its Data Cloud tenant host.
 4. Run `npm run build && npm run upload-ci`, then `npm run upsert-actions -- --organization-id … --definition-id … --token …`.
@@ -181,7 +187,7 @@ scripts/                           local dev runners: run-pipeline, push-entries
 
   The admin Page UI itself hasn't been checked in a browser yet.
 
-- **Manual content: one decision per locale** (`E_{entryId}_{locale}`), by design. Add locale targeting criteria to each decision in Salesforce; manual decisions aren't covered by Personalization's localization setup.
+- **Manual content: one decision per record per selected locale** (`E_{entryId}_{locale}`), by design. The sync's **Manual locales** default to the space's default locale. A Point holds 25 decisions, so records × locales must stay within 25; the Page blocks a save that would exceed it. Past that, use Recommendations: model the localized variants in the item Data Graph and let one Recommender serve them. Add locale targeting criteria to each manual decision in Salesforce; manual decisions aren't covered by Personalization's localization setup. Deselecting a locale retires its decisions, but retired (Draft) decisions still count toward the 25, since the API can't delete them.
 - **Embed code.** The Page generates it from the content schema's field list (`lib/embed.ts`). The server-side `POST {tenant}/personalization/decisions` request is proven. TODO(verify): the browser `SalesforceInteractions.Personalization.fetch` path.
 
 **Other open items:**
