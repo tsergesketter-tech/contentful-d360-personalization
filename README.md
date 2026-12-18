@@ -51,7 +51,7 @@ Every synced content type shares one Ingestion API connection, labelled `Content
 - A locale gets a localization row only if the entry has its own value in at least one localized field. The sync's **Recommendations localizations** setting (blank = all) limits which locales get a localization row; the default locale's rows are always sent. Rows for a locale you deselect are deleted on the next sync.
 
 - Decision names are `E_{entryId}_{locale}`, made API-name safe.
-- Asset links are resolved to `https:` file URLs.
+- Asset links are resolved to `https:` file URLs; a list of asset links is written as comma-joined URLs.
 - Rich Text is flattened to plain text.
 - Symbol arrays are joined with commas.
 - Entry references, Object, and Location fields are not mapped yet.
@@ -107,6 +107,26 @@ So the site can echo what it rendered, every ManualContent schema and decision a
 
 **The site owns SDK init and consent.** The script never calls `SalesforceInteractions.init`. Until the site does, normally in its sitemap, with an opt-in consent (`SalesforceInteractions.init({ consents: [{ provider, purpose: 'Tracking', status: 'Opt In' }] })`), the SDK loads but sends nothing. Proven 2026-10-12 in headless Chrome against `ContentfulWeb`: with no init, the beacon and config loaded and no events went out. With init, impressions for each tagged item and a `View Catalog Object Detail` on click went out, with `attributePoint` / `attributePosition` / `attributeLocale` flattened by the SDK, and they landed in the engagement DMO.
 
+## Placing personalized content on a page
+
+The app adds a **Personalization Point** appearance for Short text fields. It lists the Points authored in the Salesforce Personalization app in the installation's org (Flow and Block Builder Points are left out) and stores the chosen Point's API name, for example `Banner_Demo`, as a plain string. Because it's a plain string, you can query `fields.point=Banner_Demo` to find every entry that uses a Point.
+
+Recommended model: a small **`personalizedSlot`** content type with
+- `point`: Short text, appearance **Personalization Point**
+- `fallback`: reference to the content to show when the Point returns nothing (make it required)
+- optionally `slotKey`: Short text, a placement hint for the front end
+
+and a `Page.sections` reference array that mixes slots with ordinary components. A slot's position in that array is its position on the page, so authors reorder slots by dragging them.
+
+To enable it: add the **Entry field** location with field type Short text to the app definition (`npm run add-locations`, or the app definition page), upload the bundle, and run `upsert-actions`. Then run `migrations/05-personalized-slot.js`, which creates `personalizedSlot`. `APP_DEFINITION_ID=…` binds its `point` field to the picker, and `SLOT_PAGE_FIELD=page.blocks` adds the slot to that field's allowed types, keeping the existing ones:
+
+```
+APP_DEFINITION_ID=6ww7tmyOmTg4xhhB9j7Kd4 SLOT_PAGE_FIELD=page.blocks \
+  npx contentful-migration --space-id $CF_SPACE_ID --environment-id master migrations/05-personalized-slot.js
+```
+
+Decisions this app syncs carry the Contentful entry id (Manual: attribute `EntryId`; Recommendations: each item's `EntryId__c`), so a front end can map what the Point serves back to entries and render them with its own components. The Palonia site does this in `POST /api/slot/decision`. The app only picks the Point. The front end still requests the decision from Salesforce at render time (Web SDK or decision API) using the stored name.
+
 ## Layout
 
 ```
@@ -114,6 +134,7 @@ app/
   contentful-app-manifest.json     functions + App Actions (+ allowNetworks)
   src/locations/Page.tsx           admin UI: content type → modes → fields → records → names → pipeline
   src/locations/ConfigScreen.tsx   Salesforce/Data Cloud installation parameters
+  src/locations/PointField.tsx     entry-field widget: pick a Personalization Point
   src/components/RecordPicker.tsx  entry picker for the "selected records" scope
   src/components/PipelinePanel.tsx Recommendations pipeline checklist
   src/components/TrackingPanel.tsx tracking script, connector beacon, publish tracking config
@@ -122,10 +143,12 @@ app/
     createContentSchema.ts         App Action: create/grow the ManualContent schema
     backfillContentType.ts         App Action: sync every in-scope published entry
     provisionRecommendations.ts    App Action: status | provision
+    listPersonalizationPoints.ts   App Action: Points for the entry-field picker
     lib/                           fieldMapping, linkage, tracking, embed, sync engine, Salesforce clients
 migrations/01-personalization-sync-linkage.js
 migrations/02-personalization-tracking-config.js
 migrations/03, 04                   upgrades for spaces created before locale scoping / app-level org
+migrations/05-personalized-slot.js the personalizedSlot page component
 scripts/                           local dev runners: run-pipeline, push-entries, decide
 ```
 
@@ -137,7 +160,7 @@ scripts/                           local dev runners: run-pipeline, push-entries
    npx contentful space migration --space-id $CF_SPACE_ID --environment-id master migrations/02-personalization-tracking-config.js
    ```
    Spaces created before the per-mode locale settings (their linkage type has a `targetOrg` field) also need `migrations/04-linkage-drop-target-org.js`.
-2. In `app/`, run `npm install`, then `npm run create-app-definition`. Add the Page and App Configuration locations.
+2. In `app/`, run `npm install`, then `npm run create-app-definition`. Add the Page, App Configuration, and **Entry field** locations. The Entry field location's field type is **Short text** (Symbol).
    - Declare the installation parameters `SF_CLIENT_ID` and `SF_CLIENT_SECRET` as **Secret**. The other parameters are listed in `ConfigScreen.tsx`.
    - One installation talks to one Salesforce org. To sync a space to a different org, change that space's installation config.
    - Every parameter must be declared on the app definition, `D360_WEB_CONNECTOR_NAME` included. An undeclared one fails the install save with 422 `The property "…" is not expected`.

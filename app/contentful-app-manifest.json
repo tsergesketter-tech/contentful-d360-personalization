@@ -87,6 +87,23 @@
       "accepts": [
         "appevent.handler"
       ]
+    },
+    {
+      "id": "listPersonalizationPoints",
+      "name": "List Personalization Points",
+      "description": "Lists the Personalization Points authored in the Personalization app, for the Personalization Point entry-field picker.",
+      "path": "functions/listPersonalizationPoints.js",
+      "entryFile": "functions/listPersonalizationPoints.ts",
+      "allowNetworks": [
+        "orgfarm-04cdf309f4.test1.my.pc-rnd.salesforce.com",
+        "tth-inspire-palonia-demo.my.salesforce.com",
+        "g-2tsmjvg8ydsml0gbtdqzjwg4.c360a.salesforce.com",
+        "trailsignup-fb4f077cdf5625.my.salesforce.com",
+        "hfqt1mjtg14tmmjth12tcnrwg8.c360a.salesforce.com"
+      ],
+      "accepts": [
+        "appaction.call"
+      ]
     }
   ],
   "actions": [
@@ -174,6 +191,15 @@
       "description": "Checks the Salesforce + Data Cloud auth handshake for the saved configuration.",
       "type": "function-invocation",
       "functionId": "testConnection",
+      "category": "Custom",
+      "parameters": []
+    },
+    {
+      "id": "listPersonalizationPoints",
+      "name": "List Personalization Points",
+      "description": "Lists the Points an editor can bind a Personalization Point field to.",
+      "type": "function-invocation",
+      "functionId": "listPersonalizationPoints",
       "category": "Custom",
       "parameters": []
     }
