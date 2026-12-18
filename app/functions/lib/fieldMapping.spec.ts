@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildIngestOpenApiYaml,
+  collectAssetIds,
   decisionName,
   deriveSyncFields,
   entryToAttributeValues,
@@ -25,6 +26,8 @@ const contentType: ContentTypeLike = {
     { id: 'heroImage', name: 'Hero Image', type: 'Link', linkType: 'Asset' },
     { id: 'bodyCopy', name: 'Body Copy', type: 'RichText' },
     { id: 'related', name: 'Related', type: 'Link', linkType: 'Entry' },
+    { id: 'gallery', name: 'Gallery', type: 'Array', items: { type: 'Link', linkType: 'Asset' } },
+    { id: 'cards', name: 'Cards', type: 'Array', items: { type: 'Link', linkType: 'Entry' } },
     { id: 'legacy', name: 'Legacy', type: 'Symbol', disabled: true },
   ],
 };
@@ -41,17 +44,27 @@ const entry: EntryLike = {
     headline: { 'en-US': 'Escape to the Coast', 'de-DE': 'Ab an die Küste' },
     priceFrom: { 'en-US': 199.99 },
     heroImage: { 'en-US': { sys: { type: 'Link', linkType: 'Asset', id: 'img1' } } },
+    gallery: {
+      'en-US': [
+        { sys: { type: 'Link', linkType: 'Asset', id: 'img2' } },
+        { sys: { type: 'Link', linkType: 'Asset', id: 'deleted' } },
+        { sys: { type: 'Link', linkType: 'Asset', id: 'img1' } },
+      ],
+    },
     bodyCopy: {
       'en-US': { nodeType: 'document', content: [{ nodeType: 'paragraph', content: [{ nodeType: 'text', value: 'Half price.' }] }] },
     },
   },
 };
 
-const assetUrls = new Map([['img1', 'https://images.ctfassets.net/x/hero.jpg']]);
+const assetUrls = new Map([
+  ['img1', 'https://images.ctfassets.net/x/hero.jpg'],
+  ['img2', 'https://images.ctfassets.net/x/two.jpg'],
+]);
 
 describe('fieldMapping', () => {
   it('derives only eligible fields, honoring the selection', () => {
-    expect(deriveSyncFields(contentType).map((f) => f.fieldId)).toEqual(['internalName', 'headline', 'priceFrom', 'heroImage', 'bodyCopy']);
+    expect(deriveSyncFields(contentType).map((f) => f.fieldId)).toEqual(['internalName', 'headline', 'priceFrom', 'heroImage', 'bodyCopy', 'gallery']);
     const picked = deriveSyncFields(contentType, ['headline', 'related']);
     expect(picked).toEqual([
       { fieldId: 'headline', label: 'Headline', kind: 'text', localized: true, attributeName: 'Headline', ingestFieldName: 'Headline_c' },
@@ -65,6 +78,11 @@ describe('fieldMapping', () => {
     expect(de).toContainEqual({ attributeName: 'InternalName', value: 'Coastal Escape' }); // fell back to en-US
     expect(de).toContainEqual({ attributeName: 'HeroImage', value: 'https://images.ctfassets.net/x/hero.jpg' });
     expect(de).toContainEqual({ attributeName: 'BodyCopy', value: 'Half price.' });
+    expect(de).toContainEqual({ attributeName: 'Gallery', value: 'https://images.ctfassets.net/x/two.jpg,https://images.ctfassets.net/x/hero.jpg' });
+  });
+
+  it('collects asset ids from single and list asset fields', () => {
+    expect(collectAssetIds(entry, deriveSyncFields(contentType)).sort()).toEqual(['deleted', 'img1', 'img2']);
   });
 
   it('maps an entry to a complete root row at default-locale values', () => {

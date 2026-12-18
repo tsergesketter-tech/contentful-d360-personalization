@@ -33,7 +33,7 @@ export type ContentTypeLike = {
   fields: ContentTypeField[];
 };
 
-export type FieldKind = 'text' | 'number' | 'date' | 'boolean' | 'asset' | 'richText' | 'list';
+export type FieldKind = 'text' | 'number' | 'date' | 'boolean' | 'asset' | 'assetList' | 'richText' | 'list';
 
 export type SyncField = {
   fieldId: string;
@@ -140,9 +140,10 @@ export function fieldKind(f: ContentTypeField): FieldKind | null {
     case 'Link':
       return f.linkType === 'Asset' ? 'asset' : null;
     case 'Array':
+      if (f.items?.type === 'Link') return f.items.linkType === 'Asset' ? 'assetList' : null;
       return f.items?.type === 'Symbol' ? 'list' : null;
     default:
-      // Entry links, Object, Location, asset arrays: not mapped yet.
+      // Entry links, Object, Location: not mapped yet.
       return null;
   }
 }
@@ -208,10 +209,12 @@ function richTextToPlain(node: any): string {
 export function collectAssetIds(entry: EntryLike, fields: SyncField[]): string[] {
   const ids = new Set<string>();
   for (const f of fields) {
-    if (f.kind !== 'asset') continue;
+    if (f.kind !== 'asset' && f.kind !== 'assetList') continue;
     for (const v of Object.values(entry.fields[f.fieldId] ?? {})) {
-      const id = (v as any)?.sys?.id;
-      if (id) ids.add(id);
+      for (const link of Array.isArray(v) ? v : [v]) {
+        const id = (link as any)?.sys?.id;
+        if (id) ids.add(id);
+      }
     }
   }
   return [...ids];
@@ -229,6 +232,11 @@ export function formatValue(kind: FieldKind, raw: unknown, assetUrls: Map<string
       return String(raw);
     case 'asset':
       return assetUrls.get((raw as any)?.sys?.id) ?? null;
+    case 'assetList': {
+      // Comma-joined URLs, in field order; links to deleted or file-less assets are dropped.
+      const urls = (Array.isArray(raw) ? raw : [raw]).map((l) => assetUrls.get((l as any)?.sys?.id)).filter(Boolean);
+      return urls.length ? urls.join(',') : null;
+    }
     case 'richText':
       return richTextToPlain(raw).trim();
     case 'list':
